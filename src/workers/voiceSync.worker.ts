@@ -41,6 +41,9 @@ async function ensureModel(): Promise<AutomaticSpeechRecognitionPipeline> {
       message: `Loading tiny voice model (${activeDevice.toUpperCase()})...`,
     });
 
+    const fileProgress = new Map<string, number>();
+    let maxReported = 5;
+
     const createPipe = async (device: "webgpu" | "wasm") => {
       const loader = await pipeline(
         "automatic-speech-recognition",
@@ -53,11 +56,16 @@ async function ensureModel(): Promise<AutomaticSpeechRecognitionPipeline> {
             progress?: number;
             file?: string;
           }) => {
-            if (typeof info.progress === "number") {
+            if (typeof info.progress === "number" && info.file) {
+              fileProgress.set(info.file, info.progress);
+              const vals = Array.from(fileProgress.values());
+              const avg = vals.reduce((a, b) => a + b, 0) / Math.max(1, vals.length);
+              const smooth = Math.max(maxReported, Math.min(99, Math.round(avg)));
+              maxReported = smooth;
               self.postMessage({
                 type: "progress",
-                progress: Math.round(info.progress),
-                file: info.file || "",
+                progress: smooth,
+                file: info.file,
                 device,
               });
             }

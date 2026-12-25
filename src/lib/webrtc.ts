@@ -321,10 +321,12 @@ export class KinoMeshClient {
         }
         if (errType === "network" || errType === "disconnected") {
           this.callbacks.onConnectionStatus("reconnecting", "Reconnecting signaling...");
-          try {
-            peer.reconnect();
-          } catch {
-            // ignore
+          if (peer.disconnected && !peer.destroyed) {
+            try {
+              peer.reconnect();
+            } catch {
+              // ignore
+            }
           }
           return;
         }
@@ -335,8 +337,17 @@ export class KinoMeshClient {
         if (this.destroyed) return;
         this.callbacks.onConnectionStatus("reconnecting", "Restoring P2P link...");
         setTimeout(() => {
-          if (!this.destroyed && this.peer && !this.peer.destroyed) {
-            this.peer.reconnect();
+          if (
+            !this.destroyed &&
+            this.peer &&
+            !this.peer.destroyed &&
+            this.peer.disconnected
+          ) {
+            try {
+              this.peer.reconnect();
+            } catch {
+              // ignore
+            }
           }
         }, 1200);
       });
