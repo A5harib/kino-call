@@ -1,22 +1,20 @@
 @import "tailwindcss";
 
 :root {
-  --bg-stage: #08090b;
-  --bg-surface: #101216;
-  --bg-deck: #14171d;
-  --border-subtle: rgba(255, 255, 255, 0.08);
-  --border-strong: rgba(255, 255, 255, 0.16);
+  --bg-stage: #09090b;
+  --bg-surface: #111114;
+  --bg-deck: #16161a;
+  --border-subtle: rgba(244, 241, 234, 0.09);
+  --border-strong: rgba(244, 241, 234, 0.18);
+  --ink-primary: #f4f1ea;
+  --ink-secondary: #9c9890;
+  --ink-muted: #65625c;
   --accent-amber: #f59e0b;
-  --accent-amber-soft: rgba(245, 158, 11, 0.14);
-  --signal-green: #10b981;
-  --signal-red: #ef4444;
-  --text-primary: #f3f4f6;
-  --text-secondary: #9ca3af;
 }
 
 @theme inline {
   --color-background: var(--bg-stage);
-  --color-foreground: var(--text-primary);
+  --color-foreground: var(--ink-primary);
   --font-display: var(--font-display);
   --font-sans: var(--font-sans);
   --font-mono: var(--font-mono);
@@ -29,22 +27,18 @@
 html,
 body {
   background-color: var(--bg-stage);
-  color: var(--text-primary);
+  color: var(--ink-primary);
   overflow-x: hidden;
 }
 
-/* Subtle analog cinema grain overlay (zero layout cost) */
-.cinema-grain {
+/* Soft overhead cinema projector light - quiet, warm, zero neon */
+.screening-room-bg {
+  background-color: #09090b;
   background-image: radial-gradient(
-      circle at 18% 12%,
-      rgba(245, 158, 11, 0.08),
-      transparent 42%
-    ),
-    radial-gradient(
-      circle at 84% 78%,
-      rgba(16, 185, 129, 0.05),
-      transparent 45%
-    );
+    ellipse 65% 48% at 50% -6%,
+    rgba(244, 224, 185, 0.09),
+    transparent 70%
+  );
 }
 
 /* Crisp custom range inputs for volume and timeline */
@@ -64,9 +58,8 @@ input[type="range"].kino-slider::-webkit-slider-thumb {
   width: 13px;
   height: 13px;
   border-radius: 50%;
-  background: #f59e0b;
-  border: 2px solid #08090b;
-  box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.5);
+  background: #f4f1ea;
+  border: 2px solid #09090b;
   transition: transform 0.12s ease;
 }
 
@@ -78,8 +71,8 @@ input[type="range"].kino-slider::-moz-range-thumb {
   width: 13px;
   height: 13px;
   border-radius: 50%;
-  background: #f59e0b;
-  border: 2px solid #08090b;
+  background: #f4f1ea;
+  border: 2px solid #09090b;
 }
 
 @keyframes floatReaction {
@@ -101,10 +94,10 @@ input[type="range"].kino-slider::-moz-range-thumb {
   animation: floatReaction 2.4s cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
-@keyframes subtleRise {
+@keyframes quietFade {
   from {
     opacity: 0;
-    transform: translateY(10px);
+    transform: translateY(8px);
   }
   to {
     opacity: 1;
@@ -112,11 +105,10 @@ input[type="range"].kino-slider::-moz-range-thumb {
   }
 }
 
-.animate-rise {
-  animation: subtleRise 0.45s cubic-bezier(0.16, 1, 0.3, 1) both;
+.animate-quiet {
+  animation: quietFade 0.5s cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
-/* Custom thin dark scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
