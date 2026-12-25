@@ -1,7 +1,8 @@
 "use client";
 
-import { useEffect, useRef } from "react";
-import { MicOff, VideoOff, Crown } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { MicOff, VideoOff, Crown, Volume2, Loader2, WifiOff } from "lucide-react";
+import type { PeerIceStatus } from "@/lib/webrtc";
 
 interface VideoTileProps {
   stream: MediaStream | null;
@@ -12,7 +13,8 @@ interface VideoTileProps {
   camOn: boolean;
   speaking: boolean;
   rttMs?: number | null;
-  voiceVolume?: number; // 0..1.5 for remote peers
+  iceStatus?: PeerIceStatus;
+  voiceVolume?: number;
   compact?: boolean;
 }
 
@@ -25,21 +27,110 @@ export function VideoTile({
   camOn,
   speaking,
   rttMs,
+  iceStatus = "connected",
   voiceVolume = 1,
   compact = false,
 }: VideoTileProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
+  const [hasFrames, setHasFrames] = useState(false);
+  const [autoplayMuted, setAutoplayMuted] = useState(false);
 
   useEffect(() => {
     const el = videoRef.current;
     if (!el) return;
+
+    let cancelled = false;
+
+    const tryPlay = async () => {
+      if (!el.srcObject || cancelled) return;
+      try {
+        el.muted = isLocal;
+        await el.play();
+        if (!cancelled) setAutoplayMuted(false);
+      } catch {
+        // Browser autoplay policy blocked unmuted remote video:
+        // fall back to muted playback immediately so video NEVER freezes black!
+        if (!isLocal && !cancelled) {
+          el.muted = true;
+          setAutoplayMuted(true);
+          el.play().catch(() => {});
+        }
+      }
+    };
+
+    const syncFrameState = () => {
+      if (cancelled) return;
+      const liveVideo = Boolean(
+        stream &&
+          stream
+            .getVideoTracks()
+            .some((t) => t.enabled && t.readyState === "live" && !t.muted)
+      );
+      const decoded = el.videoWidth > 0 && el.readyState >= 2;
+      setHasFrames(liveVideo && decoded);
+    };
+
     if (el.srcObject !== stream) {
       el.srcObject = stream;
     }
-    if (stream) {
-      el.play().catch(() => {});
+
+    if (!stream) {
+      queueMicrotask(() => {
+        if (!cancelled) setHasFrames(false);
+      });
+      return () => {
+        cancelled = true;
+      };
     }
-  }, [stream]);
+
+    el.addEventListener("loadedmetadata", syncFrameState);
+    el.addEventListener("loadeddata", syncFrameState);
+    el.addEventListener("playing", syncFrameState);
+    el.addEventListener("resize", syncFrameState);
+    el.addEventListener("timeupdate", syncFrameState);
+
+    const videoTracks = stream.getVideoTracks();
+    const onTrackChange = () => {
+      syncFrameState();
+      tryPlay();
+    };
+    videoTracks.forEach((t) => {
+      t.addEventListener("unmute", onTrackChange);
+      t.addEventListener("mute", syncFrameState);
+      t.addEventListener("ended", syncFrameState);
+    });
+
+    tryPlay();
+    syncFrameState();
+
+    // Unlock audio automatically on the first click anywhere in the window
+    const unlockAudio = () => {
+      if (!isLocal && el.muted && !cancelled) {
+        el.muted = false;
+        el.play()
+          .then(() => {
+            if (!cancelled) setAutoplayMuted(false);
+          })
+          .catch(() => {});
+      }
+    };
+    window.addEventListener("pointerdown", unlockAudio, { once: true });
+
+    return () => {
+      cancelled = true;
+      el.removeEventListener("loadedmetadata", syncFrameState);
+      el.removeEventListener("loadeddata", syncFrameState);
+      el.removeEventListener("playing", syncFrameState);
+      el.removeEventListener("resize", syncFrameState);
+      el.removeEventListener("timeupdate", syncFrameState);
+      videoTracks.forEach((t) => {
+        t.removeEventListener("unmute", onTrackChange);
+        t.removeEventListener("mute", syncFrameState);
+        t.removeEventListener("ended", syncFrameState);
+      });
+      window.removeEventListener("pointerdown", unlockAudio);
+    };
+  }, [stream, isLocal]);
 
   useEffect(() => {
     const el = videoRef.current;
@@ -47,15 +138,25 @@ export function VideoTile({
     el.volume = Math.max(0, Math.min(1, voiceVolume));
   }, [voiceVolume, isLocal]);
 
-  const hasVideoTrack =
-    camOn && Boolean(stream && stream.getVideoTracks().some((t) => t.enabled && t.readyState === "live"));
+  const showVideo = camOn && hasFrames;
 
-  const initials = name
-    .trim()
-    .split(/\s+/)
-    .slice(0, 2)
-    .map((p) => p[0]?.toUpperCase() || "")
-    .join("") || "K";
+  const initials =
+    name
+      .trim()
+      .split(/\s+/)
+      .slice(0, 2)
+      .map((p) => p[0]?.toUpperCase() || "")
+      .join("") || "K";
+
+  const statusLabel = !camOn
+    ? "Camera off"
+    : !isLocal && iceStatus === "failed"
+    ? "Connection blocked (NAT / firewall)"
+    : !isLocal && (!stream || !hasFrames)
+    ? iceStatus === "reconnecting"
+      ? "Reconnecting..."
+      : "Connecting video..."
+    : null;
 
   return (
     <div
@@ -69,31 +170,56 @@ export function VideoTile({
         ref={videoRef}
         autoPlay
         playsInline
-        muted={isLocal}
+        muted={isLocal || autoplayMuted}
         className={`w-full h-full object-cover transition-opacity duration-200 ${
           isLocal ? "scale-x-[-1]" : ""
-        } ${hasVideoTrack ? "opacity-100" : "opacity-0"}`}
+        } ${showVideo ? "opacity-100" : "opacity-0"}`}
       />
 
-      {!hasVideoTrack && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center bg-gradient-to-b from-[#13161C] to-[#0B0D10]">
+      {!showVideo && (
+        <div className="absolute inset-0 flex flex-col items-center justify-center bg-gradient-to-b from-[#13161C] to-[#0B0D10] px-4 text-center">
           <div
-            className={`rounded-full flex items-center justify-center font-bold border transition-transform duration-150 ${
+            className={`rounded-full flex items-center justify-center font-medium border transition-transform duration-150 ${
               speaking
                 ? "border-amber-400/70 bg-amber-500/15 text-amber-300 scale-105"
                 : "border-white/[0.12] bg-white/[0.05] text-zinc-200"
             } ${compact ? "w-11 h-11 text-sm" : "w-16 h-16 text-xl"}`}
-            style={{ fontFamily: "var(--font-display)" }}
           >
             {initials}
           </div>
-          {!compact && (
-            <span className="mt-2.5 text-xs text-zinc-500 flex items-center gap-1.5">
-              <VideoOff className="w-3.5 h-3.5" />
-              Camera off
+          {!compact && statusLabel && (
+            <span className="mt-2.5 text-xs text-zinc-400 flex items-center gap-1.5">
+              {!camOn ? (
+                <VideoOff className="w-3.5 h-3.5 text-zinc-500" />
+              ) : iceStatus === "failed" ? (
+                <WifiOff className="w-3.5 h-3.5 text-red-400" />
+              ) : (
+                <Loader2 className="w-3.5 h-3.5 text-amber-400 animate-spin" />
+              )}
+              {statusLabel}
             </span>
           )}
         </div>
+      )}
+
+      {/* Autoplay unmute button if browser blocked unmuted remote audio */}
+      {!isLocal && autoplayMuted && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            const el = videoRef.current;
+            if (!el) return;
+            el.muted = false;
+            el.play()
+              .then(() => setAutoplayMuted(false))
+              .catch(() => {});
+          }}
+          className="absolute top-2.5 left-2.5 z-10 px-2.5 py-1 rounded-lg bg-amber-500 text-[#09090B] text-[11px] font-medium flex items-center gap-1.5 shadow-lg cursor-pointer"
+        >
+          <Volume2 className="w-3.5 h-3.5" />
+          Tap for audio
+        </button>
       )}
 
       {/* Top-right RTT latency pill */}

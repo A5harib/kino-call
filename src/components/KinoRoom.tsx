@@ -913,9 +913,10 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
               autoGainControl: true,
             },
             video: {
-              width: { ideal: 1280 },
-              height: { ideal: 720 },
-              frameRate: { ideal: 30 },
+              facingMode: "user",
+              width: { ideal: 640, max: 1280 },
+              height: { ideal: 480, max: 720 },
+              frameRate: { ideal: 24, max: 30 },
             },
           });
         }
@@ -1602,6 +1603,7 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
                     camOn={peer.profile.camOn}
                     speaking={peer.profile.speaking}
                     rttMs={peer.rttMs}
+                    iceStatus={peer.iceStatus}
                     voiceVolume={voiceVolume}
                     compact
                   />
@@ -1635,6 +1637,7 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
                     camOn={peer.profile.camOn}
                     speaking={peer.profile.speaking}
                     rttMs={peer.rttMs}
+                    iceStatus={peer.iceStatus}
                     voiceVolume={voiceVolume}
                   />
                 </div>

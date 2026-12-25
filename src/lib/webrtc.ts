@@ -14,9 +14,9 @@ export interface RaveRoomState {
   sharerName: string;
   playing: boolean;
   currentTime: number;
-  updatedAt: number; // Date.now() timestamp when currentTime was measured
+  updatedAt: number;
   playbackRate: number;
-  volume: number; // 0..1.5
+  volume: number;
   hasVideoDetected: boolean;
 }
 
@@ -44,6 +44,7 @@ export interface ChatMessage {
 
 export interface PeerProfile {
   peerId: string;
+  clientId: string;
   name: string;
   micOn: boolean;
   camOn: boolean;
@@ -51,11 +52,14 @@ export interface PeerProfile {
   isHost: boolean;
 }
 
+export type PeerIceStatus = "connecting" | "connected" | "reconnecting" | "failed";
+
 export interface RemotePeerState {
   peerId: string;
   profile: PeerProfile;
   callStream: MediaStream | null;
   rttMs: number | null;
+  iceStatus: PeerIceStatus;
 }
 
 export interface TelemetrySnapshot {
@@ -77,6 +81,8 @@ type WireMessage =
   | { type: "hello"; profile: PeerProfile }
   | { type: "roster"; peers: string[] }
   | { type: "profile"; profile: PeerProfile }
+  | { type: "request-media"; fromPeerId: string }
+  | { type: "bye"; peerId: string; clientId: string }
   | { type: "rave-state"; state: RaveRoomState }
   | { type: "rave-cmd"; cmd: RaveRemoteCommand }
   | { type: "subtitles"; payload: SyncedSubtitlePayload | null }
@@ -85,61 +91,39 @@ type WireMessage =
   | { type: "ping"; sentAt: number }
   | { type: "pong"; sentAt: number };
 
-const ICE_SERVERS: RTCIceServer[] = [
+const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
   { urls: "stun:stun.l.google.com:19302" },
   { urls: "stun:stun1.l.google.com:19302" },
-  { urls: "stun:stun2.l.google.com:19302" },
   { urls: "stun:stun.cloudflare.com:3478" },
+  { urls: "stun:stun.relay.metered.ca:80" },
 ];
 
-/**
- * Optimizes SDP for low-latency 60fps cinema + crisp stereo Opus audio.
- */
-function tuneCinemaSdp(sdp: string, isCinema: boolean): string {
-  const lines = sdp.split("\r\n");
-  const out = lines.map((line) => {
-    if (line.startsWith("a=fmtp:") && line.includes("minptime")) {
-      const additions = isCinema
-        ? "stereo=1;sprop-stereo=1;useinbandfec=1;maxaveragebitrate=128000"
-        : "useinbandfec=1;usedtx=1;maxaveragebitrate=48000";
-      if (!line.includes("maxaveragebitrate")) {
-        return `${line};${additions}`;
-      }
+function getOrCreateClientId(): string {
+  if (typeof window === "undefined") return "srv";
+  try {
+    let cid = window.localStorage.getItem("kino_client_id");
+    if (!cid || !/^[a-z0-9]{6,12}$/.test(cid)) {
+      cid = Math.random().toString(36).slice(2, 10);
+      window.localStorage.setItem("kino_client_id", cid);
     }
-    return line;
-  });
-  return out.join("\r\n");
+    return cid;
+  } catch {
+    return Math.random().toString(36).slice(2, 10);
+  }
 }
 
 /**
- * Locks RTCRtpSender parameters for high-framerate smooth playback (faster & sharper than Meet/Teams).
+ * Only tunes high-framerate cinema screen shares after connection is up,
+ * keeping mobile webcam codecs untouched and stable.
  */
-async function tuneSenderParameters(
-  pc: RTCPeerConnection | undefined,
-  isCinema: boolean
-) {
+async function tuneCinemaSender(pc: RTCPeerConnection | undefined) {
   if (!pc) return;
   try {
-    const senders = pc.getSenders();
-    for (const sender of senders) {
+    for (const sender of pc.getSenders()) {
       if (!sender.track) continue;
       if (sender.track.kind === "video") {
         try {
           sender.track.contentHint = "motion";
-        } catch {
-          // unsupported in some browsers
-        }
-        const params = sender.getParameters();
-        if (!params.encodings || params.encodings.length === 0) {
-          params.encodings = [{}];
-        }
-        params.degradationPreference = "maintain-framerate";
-        params.encodings[0].maxBitrate = isCinema ? 7_500_000 : 1_400_000;
-        params.encodings[0].maxFramerate = isCinema ? 60 : 30;
-        await sender.setParameters(params).catch(() => {});
-      } else if (sender.track.kind === "audio") {
-        try {
-          sender.track.contentHint = isCinema ? "music" : "speech";
         } catch {
           // ignore
         }
@@ -147,20 +131,34 @@ async function tuneSenderParameters(
         if (!params.encodings || params.encodings.length === 0) {
           params.encodings = [{}];
         }
-        params.encodings[0].maxBitrate = isCinema ? 128_000 : 48_000;
+        params.degradationPreference = "maintain-framerate";
+        params.encodings[0].maxBitrate = 7_500_000;
+        params.encodings[0].maxFramerate = 60;
         await sender.setParameters(params).catch(() => {});
+      } else if (sender.track.kind === "audio") {
+        try {
+          sender.track.contentHint = "music";
+        } catch {
+          // ignore
+        }
       }
     }
   } catch {
-    // ignore tuning failure
+    // ignore
   }
 }
 
 export interface KinoMeshCallbacks {
   onReady: (peerId: string, isHost: boolean) => void;
-  onConnectionStatus: (status: "connecting" | "connected" | "reconnecting" | "error", detail?: string) => void;
+  onConnectionStatus: (
+    status: "connecting" | "connected" | "reconnecting" | "error",
+    detail?: string
+  ) => void;
   onPeersChange: (peers: RemotePeerState[]) => void;
-  onRemoteCinemaStream: (stream: MediaStream | null, sharerPeerId: string | null) => void;
+  onRemoteCinemaStream: (
+    stream: MediaStream | null,
+    sharerPeerId: string | null
+  ) => void;
   onRaveState: (state: RaveRoomState) => void;
   onRaveCommand: (cmd: RaveRemoteCommand) => void;
   onSubtitlesSync: (payload: SyncedSubtitlePayload | null) => void;
@@ -172,6 +170,7 @@ export interface KinoMeshCallbacks {
 export class KinoMeshClient {
   private roomCode: string;
   private hostPeerId: string;
+  private clientId: string;
   private peer: Peer | null = null;
   private localPeerId = "";
   private isHost = false;
@@ -185,6 +184,8 @@ export class KinoMeshClient {
   private callMediaConns = new Map<string, MediaConnection>();
   private cinemaMediaConns = new Map<string, MediaConnection>();
   private peers = new Map<string, RemotePeerState>();
+  private lastSeenAt = new Map<string, number>();
+  private disconnectTimers = new Map<string, number>();
 
   private currentRaveState: RaveRoomState | null = null;
   private currentSubtitles: SyncedSubtitlePayload | null = null;
@@ -195,6 +196,7 @@ export class KinoMeshClient {
   private prevBytesSent = 0;
   private prevStatsTime = 0;
   private destroyed = false;
+  private boundPageHide: () => void;
 
   constructor(
     roomCode: string,
@@ -203,25 +205,228 @@ export class KinoMeshClient {
   ) {
     this.roomCode = roomCode.toUpperCase().replace(/[^A-Z0-9-]/g, "");
     this.hostPeerId = `kino-${this.roomCode.toLowerCase()}-host`;
+    this.clientId = getOrCreateClientId();
     this.callbacks = callbacks;
     this.localProfile = {
       peerId: "",
+      clientId: this.clientId,
       name: displayName || "Guest",
       micOn: true,
       camOn: true,
       speaking: false,
       isHost: false,
     };
+    this.boundPageHide = this.handlePageUnload.bind(this);
+  }
+
+  private handlePageUnload() {
+    if (this.destroyed) return;
+    this.broadcast({
+      type: "bye",
+      peerId: this.localPeerId,
+      clientId: this.clientId,
+    });
+    try {
+      this.peer?.destroy();
+    } catch {
+      // ignore
+    }
+  }
+
+  /**
+   * Single-initiator rule prevents WebRTC glare (double-dialing race conditions):
+   * - Guest always initiates to Host.
+   * - Host answers joining Guests instead of dialing back simultaneously.
+   * - Between two Guests, the lexicographically smaller peerId initiates.
+   */
+  private shouldInitiateTo(remotePeerId: string): boolean {
+    if (remotePeerId === this.hostPeerId) return true;
+    if (this.isHost) return false;
+    return this.localPeerId < remotePeerId;
+  }
+
+  /**
+   * Evicts any stale peer entry belonging to the same browser/device (clientId)
+   * when that user reloads the page on mobile or desktop.
+   */
+  private evictDuplicateClient(clientId: string, keepPeerId: string) {
+    if (!clientId) return;
+    for (const [existingPeerId, state] of this.peers.entries()) {
+      if (existingPeerId !== keepPeerId && state.profile.clientId === clientId) {
+        this.removePeer(existingPeerId);
+      }
+    }
+  }
+
+  private removePeer(remoteId: string) {
+    const timer = this.disconnectTimers.get(remoteId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.disconnectTimers.delete(remoteId);
+    }
+
+    const dc = this.dataConns.get(remoteId);
+    if (dc) {
+      this.dataConns.delete(remoteId);
+      try {
+        dc.close();
+      } catch {
+        // ignore
+      }
+    }
+
+    const mc = this.callMediaConns.get(remoteId);
+    if (mc) {
+      this.callMediaConns.delete(remoteId);
+      try {
+        mc.close();
+      } catch {
+        // ignore
+      }
+    }
+
+    const cc = this.cinemaMediaConns.get(remoteId);
+    if (cc) {
+      this.cinemaMediaConns.delete(remoteId);
+      try {
+        cc.close();
+      } catch {
+        // ignore
+      }
+      if (this.currentRaveState?.sharerPeerId === remoteId) {
+        this.callbacks.onRemoteCinemaStream(null, null);
+      }
+    }
+
+    this.lastSeenAt.delete(remoteId);
+    if (this.peers.delete(remoteId)) {
+      this.emitPeers();
+    }
+  }
+
+  private updatePeerIceStatus(remoteId: string, status: PeerIceStatus) {
+    const existing = this.peers.get(remoteId);
+    if (!existing || existing.iceStatus === status) return;
+    existing.iceStatus = status;
+    this.emitPeers();
+  }
+
+  private watchPeerConnection(
+    remoteId: string,
+    pc: RTCPeerConnection | undefined,
+    isMedia: boolean
+  ) {
+    if (!pc) return;
+    let restarted = false;
+
+    const handleState = () => {
+      if (this.destroyed) return;
+      const ice = pc.iceConnectionState;
+      const conn = pc.connectionState;
+
+      if (ice === "connected" || ice === "completed" || conn === "connected") {
+        const pendingTimer = this.disconnectTimers.get(remoteId);
+        if (pendingTimer !== undefined) {
+          clearTimeout(pendingTimer);
+          this.disconnectTimers.delete(remoteId);
+        }
+        this.lastSeenAt.set(remoteId, Date.now());
+        this.updatePeerIceStatus(remoteId, "connected");
+        return;
+      }
+
+      if (ice === "checking" || ice === "new") {
+        this.updatePeerIceStatus(remoteId, "connecting");
+        return;
+      }
+
+      if (ice === "disconnected" || conn === "disconnected") {
+        this.updatePeerIceStatus(remoteId, "reconnecting");
+        if (!this.disconnectTimers.has(remoteId)) {
+          const t = window.setTimeout(() => {
+            this.disconnectTimers.delete(remoteId);
+            if (
+              pc.iceConnectionState === "disconnected" ||
+              pc.iceConnectionState === "failed" ||
+              pc.iceConnectionState === "closed" ||
+              pc.connectionState === "disconnected" ||
+              pc.connectionState === "failed"
+            ) {
+              this.removePeer(remoteId);
+            }
+          }, 5500);
+          this.disconnectTimers.set(remoteId, t);
+        }
+        return;
+      }
+
+      if (ice === "failed" || conn === "failed") {
+        if (!restarted && isMedia && typeof pc.restartIce === "function") {
+          restarted = true;
+          this.updatePeerIceStatus(remoteId, "reconnecting");
+          try {
+            pc.restartIce();
+          } catch {
+            // ignore
+          }
+          if (!this.disconnectTimers.has(remoteId)) {
+            const t = window.setTimeout(() => {
+              this.disconnectTimers.delete(remoteId);
+              if (
+                pc.iceConnectionState === "failed" ||
+                pc.connectionState === "failed"
+              ) {
+                this.updatePeerIceStatus(remoteId, "failed");
+              }
+            }, 6000);
+            this.disconnectTimers.set(remoteId, t);
+          }
+        } else {
+          this.updatePeerIceStatus(remoteId, "failed");
+        }
+        return;
+      }
+
+      if (ice === "closed" || conn === "closed") {
+        this.removePeer(remoteId);
+      }
+    };
+
+    pc.addEventListener("iceconnectionstatechange", handleState);
+    pc.addEventListener("connectionstatechange", handleState);
+  }
+
+  private async loadIceServers(): Promise<RTCIceServer[]> {
+    try {
+      const res = await fetch("/api/ice", { cache: "no-store" });
+      if (res.ok) {
+        const data = (await res.json()) as { iceServers?: RTCIceServer[] };
+        if (Array.isArray(data.iceServers) && data.iceServers.length > 0) {
+          return data.iceServers;
+        }
+      }
+    } catch {
+      // Fallback to default STUN list
+    }
+    return DEFAULT_ICE_SERVERS;
   }
 
   async connect(localStream: MediaStream | null) {
     this.localCallStream = localStream;
     this.callbacks.onConnectionStatus("connecting", "Opening direct P2P channel...");
 
-    // Dynamic browser-only import of peerjs
-    const { default: PeerCtor } = await import("peerjs");
+    if (typeof window !== "undefined") {
+      window.addEventListener("pagehide", this.boundPageHide);
+      window.addEventListener("beforeunload", this.boundPageHide);
+    }
 
-    // Local BroadcastChannel accelerates multi-tab discovery on same machine
+    const [{ default: PeerCtor }, iceServers] = await Promise.all([
+      import("peerjs"),
+      this.loadIceServers(),
+    ]);
+
+    if (this.destroyed) return;
+
     if (typeof BroadcastChannel !== "undefined") {
       this.broadcastChannel = new BroadcastChannel(`kino-room-${this.roomCode}`);
       this.broadcastChannel.onmessage = (ev) => {
@@ -230,24 +435,20 @@ export class KinoMeshClient {
           data?.type === "announce" &&
           data.peerId &&
           data.peerId !== this.localPeerId &&
-          !this.dataConns.has(data.peerId)
+          !this.dataConns.has(data.peerId) &&
+          this.shouldInitiateTo(data.peerId)
         ) {
           this.connectToPeer(data.peerId);
         }
       };
     }
 
-    const startPeer = (requestedId?: string) => {
+    const startPeer = (requestedId: string) => {
       if (this.destroyed) return;
-      const peer = requestedId
-        ? new PeerCtor(requestedId, {
-            debug: 0,
-            config: { iceServers: ICE_SERVERS, iceCandidatePoolSize: 4 },
-          })
-        : new PeerCtor({
-            debug: 0,
-            config: { iceServers: ICE_SERVERS, iceCandidatePoolSize: 4 },
-          });
+      const peer = new PeerCtor(requestedId, {
+        debug: 0,
+        config: { iceServers, iceCandidatePoolSize: 4 },
+      });
 
       this.peer = peer;
 
@@ -266,10 +467,8 @@ export class KinoMeshClient {
           this.isHost ? "Room Host · P2P Ready" : "Connected · Direct P2P"
         );
 
-        // Announce over BroadcastChannel for instant local-tab testing
         this.broadcastChannel?.postMessage({ type: "announce", peerId: id });
 
-        // If guest, immediately dial the deterministic room host
         if (!this.isHost) {
           this.connectToPeer(this.hostPeerId);
         }
@@ -282,41 +481,48 @@ export class KinoMeshClient {
       });
 
       peer.on("call", (call) => {
-        const kind = (call.metadata as { kind?: string } | undefined)?.kind || "call";
+        const meta = (call.metadata || {}) as {
+          kind?: string;
+          profile?: PeerProfile;
+        };
+        const kind = meta.kind || "call";
+
         if (kind === "cinema") {
-          // Receive-only answer for incoming cinema/tab share stream
           call.answer();
           call.on("stream", (remoteStream) => {
-            this.callbacks.onRemoteCinemaStream(remoteStream, call.peer);
+            const fresh = new MediaStream(remoteStream.getTracks());
+            this.callbacks.onRemoteCinemaStream(fresh, call.peer);
           });
           call.on("close", () => {
+            this.cinemaMediaConns.delete(call.peer);
             this.callbacks.onRemoteCinemaStream(null, null);
           });
           this.cinemaMediaConns.set(call.peer, call);
-        } else {
-          // Answer regular webcam/mic call with our local stream (if any)
-          call.answer(this.localCallStream ?? undefined, {
-            sdpTransform: (sdp: string) => tuneCinemaSdp(sdp, false),
-          });
-          setTimeout(() => tuneSenderParameters(call.peerConnection, false), 500);
-          this.bindIncomingCallStream(call);
+          return;
         }
+
+        // Evict any previous stale session from the same device (e.g. mobile reload)
+        if (meta.profile?.clientId) {
+          this.evictDuplicateClient(meta.profile.clientId, call.peer);
+        }
+
+        // Answer incoming media call cleanly without mutating mobile SDP
+        call.answer(this.localCallStream ?? undefined);
+        this.bindCallConnection(call, meta.profile);
       });
 
       peer.on("error", (err) => {
         if (this.destroyed) return;
         const errType = (err as { type?: string }).type || "";
         if (errType === "unavailable-id" && requestedId === this.hostPeerId) {
-          // Room already has a host — seamlessly join as a guest peer!
           peer.destroy();
-          const guestId = `kino-${this.roomCode.toLowerCase()}-${Math.random()
+          const guestId = `kino-${this.roomCode.toLowerCase()}-${this.clientId}-${Math.random()
             .toString(36)
-            .slice(2, 8)}`;
+            .slice(2, 6)}`;
           startPeer(guestId);
           return;
         }
         if (errType === "peer-unavailable") {
-          // Host left or hasn't joined yet — stay connected and wait
           return;
         }
         if (errType === "network" || errType === "disconnected") {
@@ -353,7 +559,6 @@ export class KinoMeshClient {
       });
     };
 
-    // First attempt deterministic host ID; auto-falls back to guest if taken
     startPeer(this.hostPeerId);
   }
 
@@ -367,15 +572,17 @@ export class KinoMeshClient {
       return;
     }
 
-    const conn = this.peer.connect(remotePeerId, { reliable: true });
+    const conn = this.peer.connect(remotePeerId, {
+      reliable: true,
+      metadata: { profile: this.localProfile },
+    });
     this.setupDataConnection(conn);
 
-    // Initiate media call if we have a local camera/mic stream
-    if (this.localCallStream) {
+    // Single-initiator: only the initiator places the media call
+    if (this.localCallStream && !this.callMediaConns.has(remotePeerId)) {
       this.dialCallStream(remotePeerId);
     }
 
-    // If we are currently sharing a cinema tab/local movie stream, push it too!
     if (this.localCinemaStream) {
       this.dialCinemaStream(remotePeerId, this.localCinemaStream);
     }
@@ -383,15 +590,21 @@ export class KinoMeshClient {
 
   private dialCallStream(remotePeerId: string) {
     if (!this.peer || !this.localCallStream) return;
-    if (this.callMediaConns.has(remotePeerId)) return;
+    const prevCall = this.callMediaConns.get(remotePeerId);
+    if (prevCall) {
+      try {
+        prevCall.close();
+      } catch {
+        // ignore
+      }
+      this.callMediaConns.delete(remotePeerId);
+    }
 
     const call = this.peer.call(remotePeerId, this.localCallStream, {
-      metadata: { kind: "call" },
-      sdpTransform: (sdp: string) => tuneCinemaSdp(sdp, false),
+      metadata: { kind: "call", profile: this.localProfile },
     });
     if (!call) return;
-    setTimeout(() => tuneSenderParameters(call.peerConnection, false), 500);
-    this.bindIncomingCallStream(call);
+    this.bindCallConnection(call);
   }
 
   private dialCinemaStream(remotePeerId: string, stream: MediaStream) {
@@ -405,36 +618,82 @@ export class KinoMeshClient {
       }
     }
     const call = this.peer.call(remotePeerId, stream, {
-      metadata: { kind: "cinema" },
-      sdpTransform: (sdp: string) => tuneCinemaSdp(sdp, true),
+      metadata: { kind: "cinema", profile: this.localProfile },
     });
     if (!call) return;
-    setTimeout(() => tuneSenderParameters(call.peerConnection, true), 500);
+    call.peerConnection?.addEventListener("connectionstatechange", () => {
+      if (call.peerConnection?.connectionState === "connected") {
+        tuneCinemaSender(call.peerConnection);
+      }
+    });
     this.cinemaMediaConns.set(remotePeerId, call);
   }
 
-  private bindIncomingCallStream(call: MediaConnection) {
-    this.callMediaConns.set(call.peer, call);
-    call.on("stream", (remoteStream) => {
-      const existing = this.peers.get(call.peer);
-      this.peers.set(call.peer, {
-        peerId: call.peer,
-        profile: existing?.profile ?? {
-          peerId: call.peer,
-          name: "Participant",
+  private bindCallConnection(call: MediaConnection, initialProfile?: PeerProfile) {
+    const remoteId = call.peer;
+
+    // Close superseded call for same peer if one existed
+    const existingCall = this.callMediaConns.get(remoteId);
+    if (existingCall && existingCall !== call) {
+      try {
+        existingCall.close();
+      } catch {
+        // ignore
+      }
+    }
+    this.callMediaConns.set(remoteId, call);
+    this.lastSeenAt.set(remoteId, Date.now());
+    this.watchPeerConnection(remoteId, call.peerConnection, true);
+
+    const publishStream = (remoteStream: MediaStream) => {
+      if (this.destroyed) return;
+      const existing = this.peers.get(remoteId);
+      const profile: PeerProfile = existing?.profile ??
+        initialProfile ?? {
+          peerId: remoteId,
+          clientId: "",
+          name: "Connecting...",
           micOn: true,
           camOn: true,
           speaking: false,
-          isHost: call.peer === this.hostPeerId,
-        },
-        callStream: remoteStream,
+          isHost: remoteId === this.hostPeerId,
+        };
+
+      if (profile.clientId) {
+        this.evictDuplicateClient(profile.clientId, remoteId);
+      }
+
+      // Create a fresh MediaStream wrapper so React always re-binds when video track arrives after audio
+      const cloned = new MediaStream(remoteStream.getTracks());
+      this.peers.set(remoteId, {
+        peerId: remoteId,
+        profile: { ...profile, peerId: remoteId },
+        callStream: cloned,
         rttMs: existing?.rttMs ?? null,
+        iceStatus: existing?.iceStatus ?? "connecting",
       });
       this.emitPeers();
+    };
+
+    call.on("stream", (remoteStream) => {
+      publishStream(remoteStream);
+      remoteStream.onaddtrack = () => publishStream(remoteStream);
+      remoteStream.onremovetrack = () => publishStream(remoteStream);
     });
 
     call.on("close", () => {
-      this.callMediaConns.delete(call.peer);
+      if (this.callMediaConns.get(remoteId) === call) {
+        this.callMediaConns.delete(remoteId);
+      }
+      // If DataChannel isn't alive either, remove the peer tile completely
+      const dc = this.dataConns.get(remoteId);
+      if (!dc || !dc.open) {
+        this.removePeer(remoteId);
+      }
+    });
+
+    call.on("error", () => {
+      this.updatePeerIceStatus(remoteId, "failed");
     });
   }
 
@@ -442,30 +701,47 @@ export class KinoMeshClient {
     const remoteId = conn.peer;
     if (remoteId === this.localPeerId) return;
 
+    const metaProfile = (conn.metadata as { profile?: PeerProfile } | undefined)?.profile;
+    if (metaProfile?.clientId) {
+      this.evictDuplicateClient(metaProfile.clientId, remoteId);
+    }
+
+    this.watchPeerConnection(remoteId, conn.peerConnection, false);
+
     const handleOpen = () => {
+      if (this.destroyed) return;
       this.dataConns.set(remoteId, conn);
+      this.lastSeenAt.set(remoteId, Date.now());
 
       if (!this.peers.has(remoteId)) {
         this.peers.set(remoteId, {
           peerId: remoteId,
-          profile: {
-            peerId: remoteId,
-            name: "Joining...",
-            micOn: true,
-            camOn: true,
-            speaking: false,
-            isHost: remoteId === this.hostPeerId,
-          },
+          profile: metaProfile
+            ? { ...metaProfile, peerId: remoteId }
+            : {
+                peerId: remoteId,
+                clientId: "",
+                name: "Joining...",
+                micOn: true,
+                camOn: true,
+                speaking: false,
+                isHost: remoteId === this.hostPeerId,
+              },
           callStream: null,
           rttMs: null,
+          iceStatus: "connecting",
         });
         this.emitPeers();
       }
 
-      // Send our profile immediately
+      // Immediately announce our full profile
       this.sendTo(conn, { type: "hello", profile: this.localProfile });
 
-      // If we are host, send the active mesh roster + current cinema & subtitle state
+      // If we are receive-only (no local mic/cam), ask the remote peer to dial us with their media!
+      if (!this.localCallStream && !this.callMediaConns.has(remoteId)) {
+        this.sendTo(conn, { type: "request-media", fromPeerId: this.localPeerId });
+      }
+
       if (this.isHost) {
         const peerIds = Array.from(this.dataConns.keys());
         this.sendTo(conn, { type: "roster", peers: peerIds });
@@ -477,10 +753,6 @@ export class KinoMeshClient {
         this.sendTo(conn, { type: "subtitles", payload: this.currentSubtitles });
       }
 
-      // Ensure media connections are active
-      if (this.localCallStream && !this.callMediaConns.has(remoteId)) {
-        this.dialCallStream(remoteId);
-      }
       if (this.localCinemaStream) {
         this.dialCinemaStream(remoteId, this.localCinemaStream);
       }
@@ -495,23 +767,45 @@ export class KinoMeshClient {
     conn.on("data", (raw) => {
       const msg = raw as WireMessage;
       if (!msg || typeof msg !== "object" || !("type" in msg)) return;
+      this.lastSeenAt.set(remoteId, Date.now());
 
       switch (msg.type) {
         case "hello":
         case "profile": {
+          if (msg.profile.clientId) {
+            this.evictDuplicateClient(msg.profile.clientId, remoteId);
+          }
           const prev = this.peers.get(remoteId);
           this.peers.set(remoteId, {
             peerId: remoteId,
             profile: { ...msg.profile, peerId: remoteId },
             callStream: prev?.callStream ?? null,
             rttMs: prev?.rttMs ?? null,
+            iceStatus: prev?.iceStatus ?? "connected",
           });
           this.emitPeers();
           break;
         }
+        case "request-media": {
+          if (this.localCallStream && !this.callMediaConns.has(remoteId)) {
+            this.dialCallStream(remoteId);
+          }
+          break;
+        }
+        case "bye": {
+          this.removePeer(remoteId);
+          if (msg.clientId) {
+            this.evictDuplicateClient(msg.clientId, "");
+          }
+          break;
+        }
         case "roster": {
           for (const pid of msg.peers) {
-            if (pid !== this.localPeerId && !this.dataConns.has(pid)) {
+            if (
+              pid !== this.localPeerId &&
+              !this.dataConns.has(pid) &&
+              this.shouldInitiateTo(pid)
+            ) {
               this.connectToPeer(pid);
             }
           }
@@ -556,12 +850,7 @@ export class KinoMeshClient {
     });
 
     const handleLeave = () => {
-      this.dataConns.delete(remoteId);
-      this.callMediaConns.delete(remoteId);
-      this.cinemaMediaConns.delete(remoteId);
-      if (this.peers.delete(remoteId)) {
-        this.emitPeers();
-      }
+      this.removePeer(remoteId);
     };
 
     conn.on("close", handleLeave);
@@ -591,37 +880,6 @@ export class KinoMeshClient {
   updateLocalProfile(patch: Partial<PeerProfile>) {
     this.localProfile = { ...this.localProfile, ...patch };
     this.broadcast({ type: "profile", profile: this.localProfile });
-  }
-
-  async replaceCallStream(newStream: MediaStream | null) {
-    this.localCallStream = newStream;
-    if (!newStream) return;
-
-    const newVideo = newStream.getVideoTracks()[0];
-    const newAudio = newStream.getAudioTracks()[0];
-
-    for (const [peerId, call] of this.callMediaConns.entries()) {
-      const pc = call.peerConnection;
-      if (!pc) continue;
-      for (const sender of pc.getSenders()) {
-        if (sender.track?.kind === "video" && newVideo) {
-          await sender.replaceTrack(newVideo).catch(() => {});
-        }
-        if (sender.track?.kind === "audio" && newAudio) {
-          await sender.replaceTrack(newAudio).catch(() => {});
-        }
-      }
-      if (!pc.getSenders().length) {
-        this.dialCallStream(peerId);
-      }
-    }
-
-    // Dial any peers connected via DataChannel that don't have media yet
-    for (const peerId of this.dataConns.keys()) {
-      if (!this.callMediaConns.has(peerId)) {
-        this.dialCallStream(peerId);
-      }
-    }
   }
 
   startCinemaStreamBroadcast(stream: MediaStream) {
@@ -684,9 +942,27 @@ export class KinoMeshClient {
     if (this.pingTimer) clearInterval(this.pingTimer);
     if (this.statsTimer) clearInterval(this.statsTimer);
 
-    // Lightweight DataChannel ping every 2.5s
+    // Heartbeat + dead-peer sweeper every 2.5s
     this.pingTimer = window.setInterval(() => {
-      this.broadcast({ type: "ping", sentAt: Date.now() });
+      const now = Date.now();
+      this.broadcast({ type: "ping", sentAt: now });
+
+      // Evict ghost peers that never completed handshake or silently disappeared (e.g. mobile crash/reload)
+      for (const peerId of Array.from(this.peers.keys())) {
+        const last = this.lastSeenAt.get(peerId) ?? 0;
+        const callPc = this.callMediaConns.get(peerId)?.peerConnection;
+        const iceConnected =
+          callPc?.iceConnectionState === "connected" ||
+          callPc?.iceConnectionState === "completed";
+        const dcOpen = Boolean(this.dataConns.get(peerId)?.open);
+
+        if (!iceConnected && !dcOpen && now - last > 10000) {
+          this.removePeer(peerId);
+        } else if (dcOpen && now - last > 9000) {
+          // Open channel stopped responding to pings
+          this.removePeer(peerId);
+        }
+      }
     }, 2500);
 
     // Real RTCPeerConnection.getStats() telemetry every 1.6s
@@ -765,7 +1041,9 @@ export class KinoMeshClient {
         if (this.prevStatsTime > 0 && bytesSent >= this.prevBytesSent) {
           const dt = (now - this.prevStatsTime) / 1000;
           if (dt > 0) {
-            bitrateKbps = Math.round(((bytesSent - this.prevBytesSent) * 8) / (dt * 1000));
+            bitrateKbps = Math.round(
+              ((bytesSent - this.prevBytesSent) * 8) / (dt * 1000)
+            );
           }
         }
         this.prevBytesSent = bytesSent;
@@ -795,9 +1073,21 @@ export class KinoMeshClient {
   }
 
   destroy() {
+    if (this.destroyed) return;
+    this.broadcast({
+      type: "bye",
+      peerId: this.localPeerId,
+      clientId: this.clientId,
+    });
     this.destroyed = true;
+    if (typeof window !== "undefined") {
+      window.removeEventListener("pagehide", this.boundPageHide);
+      window.removeEventListener("beforeunload", this.boundPageHide);
+    }
     if (this.pingTimer) clearInterval(this.pingTimer);
     if (this.statsTimer) clearInterval(this.statsTimer);
+    for (const t of this.disconnectTimers.values()) clearTimeout(t);
+    this.disconnectTimers.clear();
     this.broadcastChannel?.close();
     for (const c of this.dataConns.values()) c.close();
     for (const c of this.callMediaConns.values()) c.close();
