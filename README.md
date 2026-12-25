@@ -1,36 +1,21 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Kino
 
-## Getting Started
+Direct peer-to-peer 60fps video calling built for watching movies, YouTube, and Netflix together.
 
-First, run the development server:
+## What it does
+
+- **Direct P2P WebRTC mesh**: Zero SFU transcoding hops, Opus 128kbps stereo SDP tuning, and `maintain-framerate` 60fps / 7.5 Mbps cinema streams with live `getStats()` latency and bitrate telemetry.
+- **Instant tab video detection and Rave mode**: Sharing a Netflix, YouTube, Prime Video, or Disney+ tab triggers a 64x36 motion and audio detector (~420ms) that automatically flips the room into theatre layout with Ambilight glow, synced playback controls, and floating reactions.
+- **Dual cinema audio mixer**: Independent movie volume (0-200% Web Audio gain boost) and voice call volume, with automatic voice ducking when friends talk.
+- **Online subtitle directories**: Search movies and TV series via Cinemeta and OpenSubtitles v3 directly inside the call, or drop a local `.srt`, `.vtt`, or `.ass` file to sync to every participant.
+- **On-device voice subtitle sync**: Runs quantized `onnx-community/whisper-tiny.en` inside a dedicated Web Worker (WebGPU with WASM fallback) to listen to movie dialogue and lock subtitles to the live playback clock without dropping call frames.
+- **Optional Tab Remote Bridge extension**: Downloadable in one click from `/api/extension` to pass remote play, pause, seek, and volume commands directly to a shared Netflix or YouTube `<video>` element.
+
+## Run locally
 
 ```bash
+npm install
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
-
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
-
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
-
-## Learn More
-
-To learn more about Next.js, take a look at the following resources:
-
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
-
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+Open `http://localhost:3000`.
