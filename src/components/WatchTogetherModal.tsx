@@ -103,6 +103,7 @@ export function WatchTogetherModal({
               ) : (
                 <a
                   href="/api/extension"
+                  download="kino-tab-bridge-extension.zip"
                   className="text-[11px] font-mono text-zinc-300 hover:text-amber-300 flex items-center gap-1.5"
                 >
                   <Download className="w-3.5 h-3.5 text-amber-400" />

@@ -86,6 +86,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === "KINO_MEDIA_EVENT" && sender.tab && sender.tab.id) {
+    if (lastMediaTabId !== null && sender.tab.id !== lastMediaTabId) {
+      return;
+    }
     lastMediaTabId = sender.tab.id;
     const payload = {
       type: "KINO_TAB_STATE",

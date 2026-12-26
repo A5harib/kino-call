@@ -13,7 +13,7 @@ export type VoiceSyncStatus =
 
 export interface VoiceSyncUpdate {
   status: VoiceSyncStatus;
-  progress: number; // 0..100 model load progress
+  progress: number;
   device: "webgpu" | "wasm";
   message: string;
   heardText: string;
@@ -46,12 +46,6 @@ function downsampleTo16k(
   return out;
 }
 
-/**
- * Runs a tiny quantized Whisper-Tiny.en ONNX voice model inside a Web Worker,
- * tapping the shared movie/tab MediaStream audio via Web Audio API.
- * Detects spoken movie dialogue (VAD), transcribes a 4.2s window off-thread,
- * and fuzzy-locks the loaded subtitle file to the exact live playback timestamp.
- */
 export class VoiceSubtitleSyncEngine {
   private worker: Worker | null = null;
   private audioCtx: AudioContext | null = null;
@@ -74,6 +68,7 @@ export class VoiceSubtitleSyncEngine {
   ) => void;
 
   private active = false;
+  private sessionId = 0;
   private modelReady = false;
   private inFlight = false;
   private lastDispatchAt = 0;
@@ -155,6 +150,9 @@ export class VoiceSubtitleSyncEngine {
         });
       } else if (msg.type === "transcript") {
         this.inFlight = false;
+        // Drop stale transcripts that arrived after stop() or a new start()
+        if (!this.active || msg.sessionId !== this.sessionId) return;
+
         const text = String(msg.text || "")
           .replace(/\[BLANK_AUDIO\]/gi, "")
           .replace(/\(.*?\)/g, "")
@@ -173,7 +171,6 @@ export class VoiceSubtitleSyncEngine {
           return;
         }
 
-        // If subtitles are loaded, align transcript against SRT cues
         if (this.cues.length > 0) {
           const match = matchTranscriptToSubtitles(text, this.cues, {
             hintTime: this.hintTimeGetter(),
@@ -208,7 +205,6 @@ export class VoiceSubtitleSyncEngine {
             });
           }
         } else {
-          // Live AI auto-captions fallback when no subtitle file is loaded
           this.emit({
             status: "locked",
             heardText: text,
@@ -220,6 +216,7 @@ export class VoiceSubtitleSyncEngine {
         }
       } else if (msg.type === "error") {
         this.inFlight = false;
+        if (msg.sessionId !== undefined && msg.sessionId !== this.sessionId) return;
         this.emit({
           status: "error",
           message: String(msg.message || "Voice model error"),
@@ -228,15 +225,6 @@ export class VoiceSubtitleSyncEngine {
     };
 
     return this.worker;
-  }
-
-  /**
-   * Preloads the tiny Whisper model into browser cache without attaching audio yet.
-   */
-  preload() {
-    if (typeof window === "undefined") return;
-    const worker = this.ensureWorker();
-    worker.postMessage({ type: "init" });
   }
 
   start(stream: MediaStream) {
@@ -250,6 +238,7 @@ export class VoiceSubtitleSyncEngine {
       return;
     }
 
+    this.sessionId += 1;
     this.active = true;
     const worker = this.ensureWorker();
     if (!this.modelReady) {
@@ -270,7 +259,6 @@ export class VoiceSubtitleSyncEngine {
       const audioOnly = new MediaStream(stream.getAudioTracks());
       this.sourceNode = this.audioCtx.createMediaStreamSource(audioOnly);
 
-      // ScriptProcessorNode runs reliably across all browsers without needing separate AudioWorklet public files
       this.processorNode = this.audioCtx.createScriptProcessor(4096, 1, 1);
       this.silentGain = this.audioCtx.createGain();
       this.silentGain.gain.value = 0;
@@ -285,7 +273,6 @@ export class VoiceSubtitleSyncEngine {
         if (!this.active) return;
         const input = ev.inputBuffer.getChannelData(0);
 
-        // Compute quick RMS for lightweight VAD
         let sumSq = 0;
         for (let i = 0; i < input.length; i += 4) {
           sumSq += input[i] * input[i];
@@ -309,7 +296,6 @@ export class VoiceSubtitleSyncEngine {
       this.processorNode.connect(this.silentGain);
       this.silentGain.connect(this.audioCtx.destination);
 
-      // Evaluate speech buffer every 2.2s; dispatch when dialogue energy is present
       this.captureTimer = window.setInterval(() => this.maybeDispatch(), 2200);
     } catch (err) {
       this.emit({
@@ -320,10 +306,6 @@ export class VoiceSubtitleSyncEngine {
     }
   }
 
-  /**
-   * Forces an immediate voice-sync pass on the current ring buffer
-   * (useful right after seeking or clicking "Sync Now").
-   */
   triggerImmediateSync() {
     this.lastDispatchAt = 0;
     this.maybeDispatch(true);
@@ -335,9 +317,8 @@ export class VoiceSubtitleSyncEngine {
     }
 
     const now = Date.now();
-    // After initial lock, check less often (every 10s) to keep CPU near zero;
-    // before lock, check every 4.5s for fast lock-on!
-    const cooldownMs = this.state.confidence >= 0.55 && this.cues.length > 0 ? 10000 : 4500;
+    const cooldownMs =
+      this.state.confidence >= 0.55 && this.cues.length > 0 ? 10000 : 4500;
     if (!force && now - this.lastDispatchAt < cooldownMs) return;
     if (this.filledSamples < TARGET_SAMPLE_RATE * 2.5) return;
 
@@ -346,10 +327,8 @@ export class VoiceSubtitleSyncEngine {
     this.speechEnergyAccum = 0;
     this.speechFrames = 0;
 
-    // Skip near-silent segments so we don't waste inference cycles
     if (!force && avgRms < 0.008) return;
 
-    // Extract chronological audio from ring buffer
     const ordered = new Float32Array(this.filledSamples);
     if (this.filledSamples < TARGET_SAMPLES) {
       ordered.set(this.ringBuffer.subarray(0, this.filledSamples));
@@ -370,6 +349,7 @@ export class VoiceSubtitleSyncEngine {
       {
         type: "transcribe",
         id: `tr-${now}`,
+        sessionId: this.sessionId,
         audio: ordered,
         capturedAt: now,
         durationSeconds: ordered.length / TARGET_SAMPLE_RATE,
@@ -400,6 +380,7 @@ export class VoiceSubtitleSyncEngine {
   }
 
   stop() {
+    this.sessionId += 1;
     this.active = false;
     this.inFlight = false;
     this.stopAudio();

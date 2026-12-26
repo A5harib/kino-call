@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { MicOff, VideoOff, Crown, Volume2, Loader2, WifiOff } from "lucide-react";
+import { MicOff, VideoOff, Crown, Loader2, WifiOff } from "lucide-react";
 import type { PeerIceStatus } from "@/lib/webrtc";
 
 interface VideoTileProps {
@@ -14,10 +14,14 @@ interface VideoTileProps {
   speaking: boolean;
   rttMs?: number | null;
   iceStatus?: PeerIceStatus;
-  voiceVolume?: number;
   compact?: boolean;
 }
 
+/**
+ * Renders video only (always muted so browser autoplay policies never freeze video).
+ * Remote audio is played through dedicated always-mounted <audio> elements in KinoRoom,
+ * so hiding or collapsing the participants rail never silences friends.
+ */
 export function VideoTile({
   stream,
   name,
@@ -28,12 +32,10 @@ export function VideoTile({
   speaking,
   rttMs,
   iceStatus = "connected",
-  voiceVolume = 1,
   compact = false,
 }: VideoTileProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const [hasFrames, setHasFrames] = useState(false);
-  const [autoplayMuted, setAutoplayMuted] = useState(false);
 
   useEffect(() => {
     const el = videoRef.current;
@@ -41,21 +43,10 @@ export function VideoTile({
 
     let cancelled = false;
 
-    const tryPlay = async () => {
+    const tryPlay = () => {
       if (!el.srcObject || cancelled) return;
-      try {
-        el.muted = isLocal;
-        await el.play();
-        if (!cancelled) setAutoplayMuted(false);
-      } catch {
-        // Browser autoplay policy blocked unmuted remote video:
-        // fall back to muted playback immediately so video NEVER freezes black!
-        if (!isLocal && !cancelled) {
-          el.muted = true;
-          setAutoplayMuted(true);
-          el.play().catch(() => {});
-        }
-      }
+      el.muted = true;
+      el.play().catch(() => {});
     };
 
     const syncFrameState = () => {
@@ -66,7 +57,7 @@ export function VideoTile({
             .getVideoTracks()
             .some((t) => t.enabled && t.readyState === "live" && !t.muted)
       );
-      const decoded = el.videoWidth > 0 && el.readyState >= 2;
+      const decoded = el.videoWidth > 2 && el.readyState >= 2;
       setHasFrames(liveVideo && decoded);
     };
 
@@ -103,19 +94,6 @@ export function VideoTile({
     tryPlay();
     syncFrameState();
 
-    // Unlock audio automatically on the first click anywhere in the window
-    const unlockAudio = () => {
-      if (!isLocal && el.muted && !cancelled) {
-        el.muted = false;
-        el.play()
-          .then(() => {
-            if (!cancelled) setAutoplayMuted(false);
-          })
-          .catch(() => {});
-      }
-    };
-    window.addEventListener("pointerdown", unlockAudio, { once: true });
-
     return () => {
       cancelled = true;
       el.removeEventListener("loadedmetadata", syncFrameState);
@@ -128,15 +106,8 @@ export function VideoTile({
         t.removeEventListener("mute", syncFrameState);
         t.removeEventListener("ended", syncFrameState);
       });
-      window.removeEventListener("pointerdown", unlockAudio);
     };
-  }, [stream, isLocal]);
-
-  useEffect(() => {
-    const el = videoRef.current;
-    if (!el || isLocal) return;
-    el.volume = Math.max(0, Math.min(1, voiceVolume));
-  }, [voiceVolume, isLocal]);
+  }, [stream]);
 
   const showVideo = camOn && hasFrames;
 
@@ -151,7 +122,7 @@ export function VideoTile({
   const statusLabel = !camOn
     ? "Camera off"
     : !isLocal && iceStatus === "failed"
-    ? "Connection blocked (NAT / firewall)"
+    ? "Connection blocked (NAT)"
     : !isLocal && (!stream || !hasFrames)
     ? iceStatus === "reconnecting"
       ? "Reconnecting..."
@@ -164,26 +135,26 @@ export function VideoTile({
         speaking
           ? "border-amber-400 shadow-[0_0_0_2px_rgba(245,158,11,0.35)]"
           : "border-white/[0.08]"
-      } ${compact ? "aspect-video w-full" : "w-full h-full min-h-[180px]"}`}
+      } ${compact ? "aspect-video w-full shrink-0" : "w-full h-full min-h-[160px]"}`}
     >
       <video
         ref={videoRef}
         autoPlay
         playsInline
-        muted={isLocal || autoplayMuted}
+        muted
         className={`w-full h-full object-cover transition-opacity duration-200 ${
           isLocal ? "scale-x-[-1]" : ""
         } ${showVideo ? "opacity-100" : "opacity-0"}`}
       />
 
       {!showVideo && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center bg-gradient-to-b from-[#13161C] to-[#0B0D10] px-4 text-center">
+        <div className="absolute inset-0 flex flex-col items-center justify-center bg-gradient-to-b from-[#13161C] to-[#0B0D10] px-3 text-center">
           <div
             className={`rounded-full flex items-center justify-center font-medium border transition-transform duration-150 ${
               speaking
                 ? "border-amber-400/70 bg-amber-500/15 text-amber-300 scale-105"
                 : "border-white/[0.12] bg-white/[0.05] text-zinc-200"
-            } ${compact ? "w-11 h-11 text-sm" : "w-16 h-16 text-xl"}`}
+            } ${compact ? "w-9 h-9 text-xs" : "w-16 h-16 text-xl"}`}
           >
             {initials}
           </div>
@@ -202,38 +173,16 @@ export function VideoTile({
         </div>
       )}
 
-      {/* Autoplay unmute button if browser blocked unmuted remote audio */}
-      {!isLocal && autoplayMuted && (
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            const el = videoRef.current;
-            if (!el) return;
-            el.muted = false;
-            el.play()
-              .then(() => setAutoplayMuted(false))
-              .catch(() => {});
-          }}
-          className="absolute top-2.5 left-2.5 z-10 px-2.5 py-1 rounded-lg bg-amber-500 text-[#09090B] text-[11px] font-medium flex items-center gap-1.5 shadow-lg cursor-pointer"
-        >
-          <Volume2 className="w-3.5 h-3.5" />
-          Tap for audio
-        </button>
-      )}
-
-      {/* Top-right RTT latency pill */}
       {!isLocal && typeof rttMs === "number" && rttMs > 0 && (
-        <div className="absolute top-2.5 right-2.5 px-2 py-0.5 rounded-md bg-black/65 backdrop-blur-sm border border-white/[0.08] text-[10px] font-mono text-emerald-400">
+        <div className="absolute top-2 right-2 px-1.5 py-0.5 rounded-md bg-black/65 backdrop-blur-sm border border-white/[0.08] text-[10px] font-mono text-emerald-400">
           {rttMs}ms
         </div>
       )}
 
-      {/* Bottom identity bar */}
-      <div className="absolute inset-x-0 bottom-0 p-2 sm:p-2.5 bg-gradient-to-t from-black/80 via-black/35 to-transparent flex items-center justify-between gap-2">
+      <div className="absolute inset-x-0 bottom-0 p-2 bg-gradient-to-t from-black/80 via-black/35 to-transparent flex items-center justify-between gap-2">
         <div className="flex items-center gap-1.5 min-w-0">
           {isHost && (
-            <Crown className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+            <Crown className="w-3 h-3 text-amber-400 shrink-0" />
           )}
           <span className="text-xs font-medium text-white truncate">
             {name}

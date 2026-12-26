@@ -105,7 +105,11 @@ function extractYouTubeId(input: string): string | null {
     if (host === "youtu.be") return u.pathname.slice(1).split("/")[0] || null;
     if (host.includes("youtube.com")) {
       if (u.pathname === "/watch") return u.searchParams.get("v");
-      if (u.pathname.startsWith("/shorts/") || u.pathname.startsWith("/embed/") || u.pathname.startsWith("/live/")) {
+      if (
+        u.pathname.startsWith("/shorts/") ||
+        u.pathname.startsWith("/embed/") ||
+        u.pathname.startsWith("/live/")
+      ) {
         return u.pathname.split("/")[2] || null;
       }
     }
@@ -115,18 +119,54 @@ function extractYouTubeId(input: string): string | null {
   return null;
 }
 
+/**
+ * Always-mounted remote peer audio player so hiding or collapsing the
+ * participants rail (on desktop or mobile) never silences friends' voices.
+ */
+function PeerAudioSink({
+  stream,
+  volume,
+  unlockTrigger,
+  onAutoplayBlocked,
+}: {
+  stream: MediaStream | null;
+  volume: number;
+  unlockTrigger: number;
+  onAutoplayBlocked: () => void;
+}) {
+  const audioRef = useRef<HTMLAudioElement>(null);
+
+  useEffect(() => {
+    const el = audioRef.current;
+    if (!el || !stream) return;
+    if (el.srcObject !== stream) {
+      el.srcObject = stream;
+    }
+    el.volume = Math.max(0, Math.min(1, volume));
+    el.play().catch(() => {
+      onAutoplayBlocked();
+    });
+  }, [stream, volume, unlockTrigger, onAutoplayBlocked]);
+
+  return <audio ref={audioRef} autoPlay playsInline className="hidden" />;
+}
+
 export function KinoRoom({ roomCode }: { roomCode: string }) {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const normalizedCode = roomCode.toUpperCase().replace(/[^A-Z0-9-]/g, "") || "KINO-0001";
+  const normalizedCode =
+    roomCode.toUpperCase().replace(/[^A-Z0-9-]/g, "") || "KINO-0001";
 
   // Identity & connection state
   const [displayName, setDisplayName] = useState("Guest");
   const [localPeerId, setLocalPeerId] = useState("");
   const [isHost, setIsHost] = useState(false);
-  const [connStatus, setConnStatus] = useState<"connecting" | "connected" | "reconnecting" | "error">("connecting");
+  const [connStatus, setConnStatus] = useState<
+    "connecting" | "connected" | "reconnecting" | "error"
+  >("connecting");
   const [connDetail, setConnDetail] = useState("Starting P2P mesh...");
   const [copiedLink, setCopiedLink] = useState(false);
+  const [canShareTab, setCanShareTab] = useState(false);
 
   // Local media & peers
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
@@ -134,6 +174,8 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
   const [camOn, setCamOn] = useState(true);
   const [localSpeaking, setLocalSpeaking] = useState(false);
   const [peers, setPeers] = useState<RemotePeerState[]>([]);
+  const [audioUnlockTick, setAudioUnlockTick] = useState(0);
+  const [audioBlocked, setAudioBlocked] = useState(false);
   const [telemetry, setTelemetry] = useState<TelemetrySnapshot>({
     rttMs: 0,
     fps: 60,
@@ -145,19 +187,23 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
 
   // Cinema / Rave Mode state
   const [rave, setRave] = useState<RaveRoomState>(INITIAL_RAVE_STATE);
-  const [localCinemaStream, setLocalCinemaStream] = useState<MediaStream | null>(null);
-  const [remoteCinemaStream, setRemoteCinemaStream] = useState<MediaStream | null>(null);
+  const [localCinemaStream, setLocalCinemaStream] = useState<MediaStream | null>(
+    null
+  );
+  const [remoteCinemaStream, setRemoteCinemaStream] =
+    useState<MediaStream | null>(null);
   const [detection, setDetection] = useState<VideoDetectionState | null>(null);
   const [ambientColor, setAmbientColor] = useState("rgb(245, 158, 11)");
   const [tabFrozenPaused, setTabFrozenPaused] = useState(false);
+  const [directAutoplayBlocked, setDirectAutoplayBlocked] = useState(false);
   const [bridgeConnected, setBridgeConnected] = useState(false);
   const [mediaTime, setMediaTime] = useState(0);
   const [mediaDuration, setMediaDuration] = useState(0);
 
   // Audio Mixer state
-  const [movieVolume, setMovieVolume] = useState(0.85); // 0..2.0 for Web Audio boost
+  const [movieVolume, setMovieVolume] = useState(0.85);
   const [movieMuted, setMovieMuted] = useState(false);
-  const [voiceVolume, setVoiceVolume] = useState(1.0); // 0..1.0
+  const [voiceVolume, setVoiceVolume] = useState(1.0);
   const [autoDuck, setAutoDuck] = useState(true);
 
   // Subtitles & Tiny Voice Model Sync state
@@ -170,7 +216,8 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
   const [subClockBase, setSubClockBase] = useState(0);
   const [subClockSetAt, setSubClockSetAt] = useState(0);
   const [voiceSyncEnabled, setVoiceSyncEnabled] = useState(false);
-  const [voiceSyncState, setVoiceSyncState] = useState<VoiceSyncUpdate>(INITIAL_VOICE_STATE);
+  const [voiceSyncState, setVoiceSyncState] =
+    useState<VoiceSyncUpdate>(INITIAL_VOICE_STATE);
   const [activeCueText, setActiveCueText] = useState("");
 
   // UI Overlays & Panels
@@ -188,7 +235,7 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
   const [unreadChat, setUnreadChat] = useState(0);
   const [reactions, setReactions] = useState<FloatingReaction[]>([]);
 
-  // Refs for imperative engines
+  // Imperative refs (prevents stale closures in WebRTC/bridge callbacks!)
   const meshRef = useRef<KinoMeshClient | null>(null);
   const detectorRef = useRef<TabVideoDetector | null>(null);
   const mixerRef = useRef<CinemaAudioMixer | null>(null);
@@ -202,21 +249,48 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
   const idleTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const raveRef = useRef<RaveRoomState>(INITIAL_RAVE_STATE);
+  const localCinemaStreamRef = useRef<MediaStream | null>(null);
+  const localStreamRef = useRef<MediaStream | null>(null);
+  const localPeerIdRef = useRef("");
   const subCuesRef = useRef<SubtitleCue[]>([]);
+  const subTitleRef = useRef("");
+  const subLangNameRef = useRef("");
   const mediaTimeRef = useRef(0);
   const localObjectUrlRef = useRef<string | null>(null);
   const autoDetectedOnceRef = useRef(false);
   const showChatRef = useRef(false);
   const reactionSeqRef = useRef(0);
+  const executePlaybackRef = useRef<
+    (
+      action: RaveRemoteCommand["action"],
+      value?: number,
+      fromRemote?: boolean,
+      actorName?: string
+    ) => void
+  >(() => {});
 
   useEffect(() => {
     raveRef.current = rave;
   }, [rave]);
 
   useEffect(() => {
+    localCinemaStreamRef.current = localCinemaStream;
+  }, [localCinemaStream]);
+
+  useEffect(() => {
+    localStreamRef.current = localStream;
+  }, [localStream]);
+
+  useEffect(() => {
+    localPeerIdRef.current = localPeerId;
+  }, [localPeerId]);
+
+  useEffect(() => {
     subCuesRef.current = subCues;
+    subTitleRef.current = subTitle;
+    subLangNameRef.current = subLangName;
     voiceEngineRef.current?.setCues(subCues);
-  }, [subCues]);
+  }, [subCues, subTitle, subLangName]);
 
   useEffect(() => {
     showChatRef.current = showChatDrawer;
@@ -228,16 +302,48 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
     toastTimerRef.current = window.setTimeout(() => setToast(null), 3800);
   }, []);
 
-  const spawnReaction = useCallback((emoji: string, senderName: string, id: string) => {
-    const leftPct = 15 + Math.random() * 70;
-    setReactions((prev) => [...prev.slice(-14), { id, emoji, senderName, leftPct }]);
-    window.setTimeout(() => {
-      setReactions((prev) => prev.filter((r) => r.id !== id));
-    }, 2500);
+  const spawnReaction = useCallback(
+    (emoji: string, senderName: string, id: string) => {
+      const leftPct = 15 + Math.random() * 70;
+      setReactions((prev) => [
+        ...prev.slice(-14),
+        { id, emoji, senderName, leftPct },
+      ]);
+      window.setTimeout(() => {
+        setReactions((prev) => prev.filter((r) => r.id !== id));
+      }, 2500);
+    },
+    []
+  );
+
+  const unlockAllAudio = useCallback(() => {
+    mixerRef.current?.resume();
+    micMeterRef.current?.resume();
+    setAudioBlocked(false);
+    setAudioUnlockTick((n) => n + 1);
+  }, []);
+
+  const handleAutoplayBlocked = useCallback(() => {
+    setAudioBlocked(true);
   }, []);
 
   const activeCinemaStream = localCinemaStream || remoteCinemaStream;
-  const isLocalSharer = Boolean(localCinemaStream) || (rave.sharerPeerId !== null && rave.sharerPeerId === localPeerId);
+  const isLocalSharer =
+    Boolean(localCinemaStream) ||
+    (rave.sharerPeerId !== null && rave.sharerPeerId === localPeerId);
+
+  // Stop ONLY our own local cinema capture (does not broadcast stop if another peer is sharing)
+  const stopLocalCinemaCaptureOnly = useCallback(() => {
+    detectorRef.current?.destroy();
+    detectorRef.current = null;
+    setDetection(null);
+    if (localCinemaStreamRef.current) {
+      localCinemaStreamRef.current.getTracks().forEach((t) => t.stop());
+      localCinemaStreamRef.current = null;
+      setLocalCinemaStream(null);
+    }
+    meshRef.current?.stopCinemaStreamBroadcast();
+  }, []);
 
   // Sync Cinema Audio Mixer when stream / volume / mute / autoDuck changes
   useEffect(() => {
@@ -246,7 +352,6 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
     if (remoteCinemaStream) {
       mixer.attachMovieStream(remoteCinemaStream);
     } else if (localCinemaStream && rave.sourceType === "tab") {
-      // If Chrome/Edge suppressed local tab playback, Kino becomes the sole 0-200% GainNode mixer!
       const audioTrack = localCinemaStream.getAudioTracks()[0];
       const settings = audioTrack?.getSettings() as
         | (MediaTrackSettings & { suppressLocalAudioPlayback?: boolean })
@@ -268,18 +373,24 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
       directVideoRef.current.volume = Math.max(0, Math.min(1, movieVolume));
       directVideoRef.current.muted = movieMuted;
     }
-    if (cinemaVideoRef.current && remoteCinemaStream) {
-      // When routed through Web Audio mixer, keep video element muted so there is zero double audio
+    if (cinemaVideoRef.current) {
+      // Keep cinema video element muted (Web Audio mixer handles remote/suppressed audio without echo)
       cinemaVideoRef.current.muted = true;
     }
-  }, [movieVolume, movieMuted, tabFrozenPaused, remoteCinemaStream]);
+  }, [
+    movieVolume,
+    movieMuted,
+    tabFrozenPaused,
+    rave.sourceType,
+    rave.sourceUrl,
+  ]);
 
   useEffect(() => {
     mixerRef.current?.setAutoDuck(autoDuck);
   }, [autoDuck]);
 
-  // Auto-duck movie audio whenever local or any remote peer speaks
-  const anyoneSpeaking = localSpeaking || peers.some((p) => p.profile.speaking);
+  const anyoneSpeaking =
+    localSpeaking || peers.some((p) => p.profile.speaking);
   useEffect(() => {
     mixerRef.current?.notifyVoiceActivity(anyoneSpeaking);
   }, [anyoneSpeaking]);
@@ -296,9 +407,14 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
     }
   }, [activeCinemaStream, tabFrozenPaused, rave.active]);
 
-  // Apply Rave Playback Command (works from local clicks OR remote peer DataChannel commands!)
+  // Authoritative playback command executor (always invoked via executePlaybackRef)
   const executePlaybackAction = useCallback(
-    (action: RaveRemoteCommand["action"], value?: number, fromRemote = false, actorName?: string) => {
+    (
+      action: RaveRemoteCommand["action"],
+      value?: number,
+      fromRemote = false,
+      actorName?: string
+    ) => {
       const current = raveRef.current;
       if (!current.active) return;
 
@@ -307,11 +423,9 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
       }
 
       if (current.sourceType === "youtube") {
-        if (action === "play") {
-          ytRef.current?.play();
-        } else if (action === "pause") {
-          ytRef.current?.pause();
-        } else if (action === "toggle") {
+        if (action === "play") ytRef.current?.play();
+        else if (action === "pause") ytRef.current?.pause();
+        else if (action === "toggle") {
           if (current.playing) ytRef.current?.pause();
           else ytRef.current?.play();
         } else if (action === "seek" && typeof value === "number") {
@@ -326,12 +440,22 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
 
         if (!fromRemote && action !== "volume") {
           const nextPlaying =
-            action === "play" ? true : action === "pause" ? false : action === "toggle" ? !current.playing : current.playing;
+            action === "play"
+              ? true
+              : action === "pause"
+              ? false
+              : action === "toggle"
+              ? !current.playing
+              : current.playing;
           const nextTime =
             action === "seek" && typeof value === "number"
               ? value
               : action === "seekDelta" && typeof value === "number"
-              ? Math.max(0, (ytRef.current?.getCurrentTime() ?? mediaTimeRef.current) + value)
+              ? Math.max(
+                  0,
+                  (ytRef.current?.getCurrentTime() ?? mediaTimeRef.current) +
+                    value
+                )
               : ytRef.current?.getCurrentTime() ?? mediaTimeRef.current;
 
           const updated: RaveRoomState = {
@@ -348,82 +472,102 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
 
       if (current.sourceType === "direct" || current.sourceType === "local") {
         const vid = directVideoRef.current;
+        if (action === "volume" && typeof value === "number") {
+          setMovieVolume(value);
+          setMovieMuted(value === 0);
+          return;
+        }
         if (vid) {
-          if (action === "play") vid.play().catch(() => {});
-          else if (action === "pause") vid.pause();
-          else if (action === "toggle") {
-            if (vid.paused) vid.play().catch(() => {});
-            else vid.pause();
+          let nextPlaying = current.playing;
+          if (action === "play") {
+            vid.play().then(() => setDirectAutoplayBlocked(false)).catch(() => setDirectAutoplayBlocked(true));
+            nextPlaying = true;
+          } else if (action === "pause") {
+            vid.pause();
+            nextPlaying = false;
+          } else if (action === "toggle") {
+            if (vid.paused) {
+              vid.play().then(() => setDirectAutoplayBlocked(false)).catch(() => setDirectAutoplayBlocked(true));
+              nextPlaying = true;
+            } else {
+              vid.pause();
+              nextPlaying = false;
+            }
           } else if (action === "seek" && typeof value === "number") {
             vid.currentTime = Math.max(0, value);
           } else if (action === "seekDelta" && typeof value === "number") {
             vid.currentTime = Math.max(0, vid.currentTime + value);
           }
-        }
-        if (action === "volume" && typeof value === "number") {
-          setMovieVolume(value);
-          setMovieMuted(value === 0);
-        }
-        if (!fromRemote && action !== "volume") {
-          const nextPlaying =
-            action === "play" ? true : action === "pause" ? false : action === "toggle" ? !current.playing : current.playing;
-          const nextTime = vid ? vid.currentTime : mediaTimeRef.current;
+
           const updated: RaveRoomState = {
             ...current,
             playing: nextPlaying,
-            currentTime: nextTime,
+            currentTime: vid.currentTime,
             updatedAt: Date.now(),
           };
           setRave(updated);
-          meshRef.current?.broadcastRaveState(updated);
+          // Authoritative sharer always broadcasts updated state (even when triggered by guest command)
+          if (!fromRemote || current.sourceType === "local") {
+            meshRef.current?.broadcastRaveState(updated);
+          }
         }
         return;
       }
 
       // Shared Browser Tab (Netflix, YouTube tab, Prime Video, Disney+, etc.)
       if (current.sourceType === "tab") {
+        const activeLocalTab = localCinemaStreamRef.current;
+
         if (action === "volume" && typeof value === "number") {
           setMovieVolume(value);
           setMovieMuted(value === 0);
-          if (localCinemaStream && bridgeRef.current?.isConnected()) {
+          if (activeLocalTab && bridgeRef.current?.isConnected()) {
             bridgeRef.current.sendCommand("volume", Math.min(1, value));
           }
           return;
         }
 
-        // If we are the tab sharer and the Companion Bridge extension is installed, control the real Netflix/YouTube <video>!
-        if (localCinemaStream && bridgeRef.current?.isConnected()) {
+        // If we are the tab sharer and the Companion Bridge extension is installed, control real Netflix/YouTube <video>!
+        if (activeLocalTab && bridgeRef.current?.isConnected()) {
           bridgeRef.current.sendCommand(action, value).then((res) => {
             if (res.ok && res.state) {
+              const now = Date.now();
               const next: RaveRoomState = {
                 ...raveRef.current,
                 playing: res.state.playing,
                 currentTime: res.state.currentTime,
-                updatedAt: Date.now(),
+                updatedAt: now,
               };
               setTabFrozenPaused(!res.state.playing);
               setRave(next);
               setSubClockBase(res.state.currentTime);
-              setSubClockSetAt(Date.now());
+              setSubClockSetAt(now);
               meshRef.current?.broadcastRaveState(next);
             }
           });
           return;
         }
 
-        // Fallback when sharing tab without extension:
-        // Synced Cinema Freeze-Frame Pause + Audio Mute across the call!
+        // Fallback without extension: synced Cinema Freeze-Frame Pause + Audio Mute across the call
         if (action === "play" || action === "pause" || action === "toggle") {
           const nextPlaying =
-            action === "play" ? true : action === "pause" ? false : !current.playing;
+            action === "play"
+              ? true
+              : action === "pause"
+              ? false
+              : !current.playing;
           setTabFrozenPaused(!nextPlaying);
           if (cinemaVideoRef.current) {
             if (nextPlaying) cinemaVideoRef.current.play().catch(() => {});
             else cinemaVideoRef.current.pause();
           }
-          // Freeze or resume subtitle clock cleanly
+
           const now = Date.now();
-          const currentEst = subClockBase + (current.playing ? (now - subClockSetAt) / 1000 : 0);
+          const currentEst =
+            subClockSetAt > 0
+              ? subClockBase +
+                (current.playing ? (now - subClockSetAt) / 1000 : 0)
+              : mediaTimeRef.current;
           setSubClockBase(currentEst);
           setSubClockSetAt(now);
 
@@ -434,19 +578,19 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
             updatedAt: now,
           };
           setRave(updated);
-          if (!fromRemote) {
-            meshRef.current?.broadcastRaveState(updated);
-          }
+          meshRef.current?.broadcastRaveState(updated);
         } else if (action === "seekDelta" && typeof value === "number") {
-          // Nudge subtitle clock when seeking without bridge
           setSubOffset((prev) => prev + value);
         }
       }
     },
-    [localCinemaStream, showToast, subClockBase, subClockSetAt]
+    [showToast, subClockBase, subClockSetAt]
   );
 
-  // Trigger a Rave control action (routes to sharer if we're a guest on a tab/local share)
+  useEffect(() => {
+    executePlaybackRef.current = executePlaybackAction;
+  }, [executePlaybackAction]);
+
   const triggerRaveAction = useCallback(
     (action: RaveRemoteCommand["action"], value?: number) => {
       const current = raveRef.current;
@@ -455,30 +599,63 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
       if (action === "volume" && typeof value === "number") {
         setMovieVolume(value);
         setMovieMuted(value === 0);
-        if (localCinemaStream && bridgeRef.current?.isConnected()) {
+        if (localCinemaStreamRef.current && bridgeRef.current?.isConnected()) {
           bridgeRef.current.sendCommand("volume", Math.min(1, value));
         }
         return;
       }
 
-      if (current.sourceType === "tab" && !localCinemaStream) {
-        // Guest asks sharer to play/pause/seek via WebRTC DataChannel (Rave collaborative control!)
+      // Convert toggle into explicit play/pause before sending across the network so peers never invert each other
+      const explicitAction: RaveRemoteCommand["action"] =
+        action === "toggle" ? (current.playing ? "pause" : "play") : action;
+
+      const isGuestOnStreamedSource =
+        (current.sourceType === "tab" || current.sourceType === "local") &&
+        !localCinemaStreamRef.current &&
+        current.sharerPeerId !== localPeerIdRef.current;
+
+      if (isGuestOnStreamedSource) {
         meshRef.current?.sendRaveCommand({
-          action,
+          action: explicitAction,
           value,
           senderName: displayName,
         });
-        // Optimistically toggle local cinema freeze if toggling play/pause
-        if (action === "toggle" || action === "play" || action === "pause") {
-          executePlaybackAction(action, value, false);
-        }
         return;
       }
 
-      executePlaybackAction(action, value, false);
+      executePlaybackAction(explicitAction, value, false);
     },
-    [displayName, executePlaybackAction, localCinemaStream]
+    [displayName, executePlaybackAction]
   );
+
+  // Periodic sharer position heartbeat (keeps late joiners and cross-device clocks tightly aligned)
+  useEffect(() => {
+    if (!rave.active || !isLocalSharer) return;
+    if (
+      rave.sourceType !== "youtube" &&
+      rave.sourceType !== "direct" &&
+      rave.sourceType !== "local"
+    ) {
+      return;
+    }
+
+    const timer = window.setInterval(() => {
+      const cur = raveRef.current;
+      if (!cur.active) return;
+      const t =
+        cur.sourceType === "youtube"
+          ? ytRef.current?.getCurrentTime() ?? mediaTimeRef.current
+          : directVideoRef.current?.currentTime ?? mediaTimeRef.current;
+      if (!Number.isFinite(t)) return;
+      meshRef.current?.broadcastRaveState({
+        ...cur,
+        currentTime: t,
+        updatedAt: Date.now(),
+      });
+    }, 4500);
+
+    return () => clearInterval(timer);
+  }, [rave.active, rave.sourceType, isLocalSharer]);
 
   // Launch Synced YouTube Watch Party
   const handleStartYouTube = useCallback(
@@ -489,58 +666,51 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
         return;
       }
 
-      // Stop any active screen/tab share cleanly
-      if (localCinemaStream) {
-        localCinemaStream.getTracks().forEach((t) => t.stop());
-        setLocalCinemaStream(null);
-        meshRef.current?.stopCinemaStreamBroadcast();
-      }
-      detectorRef.current?.destroy();
-      detectorRef.current = null;
+      stopLocalCinemaCaptureOnly();
 
       let title = "YouTube Video";
       try {
-        const res = await fetch(`/api/media/meta?url=${encodeURIComponent(rawUrl)}`);
+        const res = await fetch(
+          `/api/media/meta?url=${encodeURIComponent(rawUrl)}`
+        );
         const meta = (await res.json()) as { title?: string };
         if (meta.title) title = meta.title;
       } catch {
         // keep default
       }
 
+      const now = Date.now();
       const nextState: RaveRoomState = {
         active: true,
         sourceType: "youtube",
         sourceUrl: videoId,
         title,
         platform: "YouTube",
-        sharerPeerId: localPeerId || "local",
+        sharerPeerId: localPeerIdRef.current || "local",
         sharerName: displayName,
         playing: true,
         currentTime: 0,
-        updatedAt: Date.now(),
+        updatedAt: now,
         playbackRate: 1,
         volume: movieVolume,
         hasVideoDetected: true,
       };
       setTabFrozenPaused(false);
+      setSubClockBase(0);
+      setSubClockSetAt(now);
       setRave(nextState);
       meshRef.current?.broadcastRaveState(nextState);
       showToast(`Rave YouTube active: ${title}`);
     },
-    [displayName, localCinemaStream, localPeerId, movieVolume, showToast]
+    [displayName, movieVolume, showToast, stopLocalCinemaCaptureOnly]
   );
 
   // Launch Direct Video URL Watch Party
   const handleStartDirectUrl = useCallback(
     (url: string) => {
-      if (localCinemaStream) {
-        localCinemaStream.getTracks().forEach((t) => t.stop());
-        setLocalCinemaStream(null);
-        meshRef.current?.stopCinemaStreamBroadcast();
-      }
-      detectorRef.current?.destroy();
-      detectorRef.current = null;
+      stopLocalCinemaCaptureOnly();
 
+      const now = Date.now();
       const title = decodeURIComponent(
         url.split("/").pop()?.split("?")[0] || "Direct Cinema Stream"
       );
@@ -550,39 +720,50 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
         sourceUrl: url,
         title,
         platform: "Direct Stream",
-        sharerPeerId: localPeerId || "local",
+        sharerPeerId: localPeerIdRef.current || "local",
         sharerName: displayName,
         playing: true,
         currentTime: 0,
-        updatedAt: Date.now(),
+        updatedAt: now,
         playbackRate: 1,
         volume: movieVolume,
         hasVideoDetected: true,
       };
       setTabFrozenPaused(false);
+      setDirectAutoplayBlocked(false);
+      setSubClockBase(0);
+      setSubClockSetAt(now);
       setRave(nextState);
       meshRef.current?.broadcastRaveState(nextState);
       showToast(`Rave Cinema loaded: ${title}`);
     },
-    [displayName, localCinemaStream, localPeerId, movieVolume, showToast]
+    [displayName, movieVolume, showToast, stopLocalCinemaCaptureOnly]
   );
 
-  // Launch Local Movie File (60fps P2P Stream via captureStream!)
+  // Launch Local Movie File (60fps P2P Stream via captureStream)
   const handleStartLocalFile = useCallback(
     (file: File) => {
+      // Check captureStream support upfront (Safari does not support HTMLMediaElement.captureStream)
+      const testVid = document.createElement("video") as HTMLVideoElement & {
+        captureStream?: () => MediaStream;
+        mozCaptureStream?: () => MediaStream;
+      };
+      if (!testVid.captureStream && !testVid.mozCaptureStream) {
+        showToast(
+          "Local movie P2P streaming requires Chrome, Brave, Edge, or Firefox."
+        );
+        return;
+      }
+
       if (localObjectUrlRef.current) {
         URL.revokeObjectURL(localObjectUrlRef.current);
       }
-      if (localCinemaStream) {
-        localCinemaStream.getTracks().forEach((t) => t.stop());
-        setLocalCinemaStream(null);
-      }
-      detectorRef.current?.destroy();
-      detectorRef.current = null;
+      stopLocalCinemaCaptureOnly();
 
       const objectUrl = URL.createObjectURL(file);
       localObjectUrlRef.current = objectUrl;
       const cleanTitle = file.name.replace(/\.[^.]+$/, "");
+      const now = Date.now();
 
       const nextState: RaveRoomState = {
         active: true,
@@ -590,25 +771,33 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
         sourceUrl: objectUrl,
         title: cleanTitle,
         platform: "Local 60fps P2P",
-        sharerPeerId: localPeerId || "local",
+        sharerPeerId: localPeerIdRef.current || "local",
         sharerName: displayName,
         playing: true,
         currentTime: 0,
-        updatedAt: Date.now(),
+        updatedAt: now,
         playbackRate: 1,
         volume: movieVolume,
         hasVideoDetected: true,
       };
       setTabFrozenPaused(false);
+      setDirectAutoplayBlocked(false);
+      setSubClockBase(0);
+      setSubClockSetAt(now);
       setRave(nextState);
       meshRef.current?.broadcastRaveState(nextState);
       showToast(`Streaming "${cleanTitle}" at 60fps P2P`);
     },
-    [displayName, localCinemaStream, localPeerId, movieVolume, showToast]
+    [displayName, movieVolume, showToast, stopLocalCinemaCaptureOnly]
   );
 
-  // Share Browser Tab (Netflix, YouTube, Prime Video, Disney+, etc.) with INSTANT VIDEO AUTO-DETECTION -> Rave Mode!
+  // Share Browser Tab with instant video auto-detection -> Rave Mode
   const handleStartTabShare = useCallback(async () => {
+    if (!navigator.mediaDevices?.getDisplayMedia) {
+      showToast("Tab sharing is supported on desktop browsers only.");
+      return;
+    }
+
     try {
       const displayOpts = {
         video: {
@@ -625,7 +814,7 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
         },
         preferCurrentTab: false,
         selfBrowserSurface: "exclude",
-        systemAudio: "include",
+        systemAudio: "exclude",
         surfaceSwitching: "include",
       } as DisplayMediaStreamOptions;
 
@@ -639,15 +828,21 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
         }
       }
 
-      // Clean up any previous detector or stream
-      detectorRef.current?.destroy();
-      if (localCinemaStream) {
-        localCinemaStream.getTracks().forEach((t) => t.stop());
+      if (stream.getAudioTracks().length === 0) {
+        showToast(
+          "No tab audio captured. Re-share with 'Also share tab audio' checked for sound and voice sync."
+        );
       }
 
+      stopLocalCinemaCaptureOnly();
+
       autoDetectedOnceRef.current = false;
+      localCinemaStreamRef.current = stream;
       setLocalCinemaStream(stream);
       setTabFrozenPaused(false);
+      const now = Date.now();
+      setSubClockBase(0);
+      setSubClockSetAt(now);
       meshRef.current?.startCinemaStreamBroadcast(stream);
 
       const initialLabel = videoTrack?.label || "Shared Tab";
@@ -657,11 +852,11 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
         sourceUrl: "",
         title: initialLabel,
         platform: "Scanning tab...",
-        sharerPeerId: localPeerId || "local",
+        sharerPeerId: localPeerIdRef.current || "local",
         sharerName: displayName,
         playing: true,
         currentTime: 0,
-        updatedAt: Date.now(),
+        updatedAt: now,
         playbackRate: 1,
         volume: movieVolume,
         hasVideoDetected: false,
@@ -669,7 +864,7 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
       setRave(baseState);
       meshRef.current?.broadcastRaveState(baseState);
 
-      // Attach Real-Time 64x36 Vision + Audio Video Detector!
+      // Attach lightweight Vision + Audio detector (used strictly for detection + Ambilight, never overrides Pause!)
       detectorRef.current = new TabVideoDetector(stream, (det) => {
         setDetection(det);
         setAmbientColor(det.ambientColor);
@@ -682,7 +877,6 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
             sourceType: "tab",
             title: det.inferredTitle,
             platform: det.platform,
-            playing: det.isPlaying,
             updatedAt: Date.now(),
             hasVideoDetected: true,
           };
@@ -692,32 +886,15 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
             `Video detected in ${det.platform} tab — Rave Cinema Mode active`
           );
 
-          // If voice sync was already enabled, attach it to the new tab stream immediately
           if (voiceSyncEnabled && stream.getAudioTracks().length > 0) {
             voiceEngineRef.current?.start(stream);
-          }
-        } else if (autoDetectedOnceRef.current) {
-          // Keep play/pause indicator synced with visual/audio motion when bridge isn't driving it
-          if (!bridgeRef.current?.isConnected() && raveRef.current.playing !== det.isPlaying && !tabFrozenPaused) {
-            const syncUpdate: RaveRoomState = {
-              ...raveRef.current,
-              playing: det.isPlaying,
-              updatedAt: Date.now(),
-            };
-            setRave(syncUpdate);
-            meshRef.current?.broadcastRaveState(syncUpdate);
           }
         }
       });
 
-      // Handle user clicking browser's native "Stop sharing" button
       videoTrack?.addEventListener("ended", () => {
-        detectorRef.current?.destroy();
-        detectorRef.current = null;
-        setDetection(null);
-        setLocalCinemaStream(null);
+        stopLocalCinemaCaptureOnly();
         setTabFrozenPaused(false);
-        meshRef.current?.stopCinemaStreamBroadcast();
         const closedState: RaveRoomState = { ...INITIAL_RAVE_STATE };
         setRave(closedState);
         meshRef.current?.broadcastRaveState(closedState);
@@ -729,36 +906,40 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
     }
   }, [
     displayName,
-    localCinemaStream,
-    localPeerId,
     movieVolume,
     showToast,
-    tabFrozenPaused,
+    stopLocalCinemaCaptureOnly,
     voiceSyncEnabled,
   ]);
 
-  const handleStopCinema = useCallback(() => {
-    detectorRef.current?.destroy();
-    detectorRef.current = null;
-    setDetection(null);
-    if (localCinemaStream) {
-      localCinemaStream.getTracks().forEach((t) => t.stop());
-      setLocalCinemaStream(null);
-    }
-    meshRef.current?.stopCinemaStreamBroadcast();
-    setTabFrozenPaused(false);
-    const offState = { ...INITIAL_RAVE_STATE };
-    setRave(offState);
-    meshRef.current?.broadcastRaveState(offState);
-    voiceEngineRef.current?.stop();
-    setVoiceSyncEnabled(false);
-  }, [localCinemaStream]);
+  const handleStopCinema = useCallback(
+    (broadcastToRoom = true) => {
+      stopLocalCinemaCaptureOnly();
+      setTabFrozenPaused(false);
+      const shouldBroadcast =
+        broadcastToRoom &&
+        raveRef.current.active &&
+        (raveRef.current.sharerPeerId === localPeerIdRef.current || isHost);
+      const offState = { ...INITIAL_RAVE_STATE };
+      setRave(offState);
+      if (shouldBroadcast) {
+        meshRef.current?.broadcastRaveState(offState);
+      }
+      voiceEngineRef.current?.stop();
+      setVoiceSyncEnabled(false);
+    },
+    [isHost, stopLocalCinemaCaptureOnly]
+  );
 
   // Boot core engines once on mount
   useEffect(() => {
     const savedName =
       window.localStorage.getItem("kino_display_name")?.trim() ||
       `Viewer-${Math.floor(100 + Math.random() * 900)}`;
+
+    const supportsDisplay =
+      typeof navigator !== "undefined" &&
+      typeof navigator.mediaDevices?.getDisplayMedia === "function";
 
     const mixer = new CinemaAudioMixer();
     mixerRef.current = mixer;
@@ -769,19 +950,26 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
       setBridgeConnected(connected);
     });
     const unsubBridgeState = bridge.onTabState((tabState) => {
-      if (raveRef.current.sourceType === "tab" && raveRef.current.active) {
+      if (
+        raveRef.current.sourceType === "tab" &&
+        raveRef.current.active &&
+        localCinemaStreamRef.current
+      ) {
+        const now = Date.now();
+        const jumped = Math.abs(tabState.currentTime - mediaTimeRef.current) > 2;
         setMediaTime(tabState.currentTime);
         mediaTimeRef.current = tabState.currentTime;
         setMediaDuration(tabState.duration);
         setSubClockBase(tabState.currentTime);
-        setSubClockSetAt(Date.now());
-        if (raveRef.current.playing !== tabState.playing) {
+        setSubClockSetAt(now);
+        if (raveRef.current.playing !== tabState.playing || jumped) {
           const updated: RaveRoomState = {
             ...raveRef.current,
             playing: tabState.playing,
             currentTime: tabState.currentTime,
-            updatedAt: Date.now(),
+            updatedAt: now,
           };
+          setTabFrozenPaused(!tabState.playing);
           setRave(updated);
           meshRef.current?.broadcastRaveState(updated);
         }
@@ -797,13 +985,13 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
         const now = Date.now();
         setSubClockBase(estimatedTime);
         setSubClockSetAt(now);
+        setSubOffset(0);
         setMediaTime(estimatedTime);
         mediaTimeRef.current = estimatedTime;
-        // Broadcast locked subtitle clock to every peer in the call!
         if (subCuesRef.current.length > 0) {
           meshRef.current?.broadcastSubtitles({
-            title: subTitle || raveRef.current.title || "Subtitles",
-            langName: subLangName || "Synced",
+            title: subTitleRef.current || raveRef.current.title || "Subtitles",
+            langName: subLangNameRef.current || "Synced",
             cues: subCuesRef.current,
             clockBaseTime: estimatedTime,
             clockSetAt: now,
@@ -820,6 +1008,7 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
 
     const mesh = new KinoMeshClient(normalizedCode, savedName, {
       onReady: (id, hostFlag) => {
+        localPeerIdRef.current = id;
         setLocalPeerId(id);
         setIsHost(hostFlag);
       },
@@ -829,38 +1018,82 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
       },
       onPeersChange: (list) => {
         setPeers(list);
+        // If the cinema sharer left the room, exit cinema stage cleanly for viewers
+        const curRave = raveRef.current;
+        if (
+          curRave.active &&
+          curRave.sharerPeerId &&
+          curRave.sharerPeerId !== localPeerIdRef.current &&
+          (curRave.sourceType === "tab" || curRave.sourceType === "local") &&
+          !list.some((p) => p.peerId === curRave.sharerPeerId)
+        ) {
+          setRemoteCinemaStream(null);
+          setRave(INITIAL_RAVE_STATE);
+        }
       },
       onRemoteCinemaStream: (stream) => {
         setRemoteCinemaStream(stream);
         if (stream && !raveRef.current.active) {
-          setRave((prev) => ({ ...prev, active: true, sourceType: "tab", playing: true }));
+          setRave((prev) => ({
+            ...prev,
+            active: true,
+            sourceType: "tab",
+            playing: true,
+          }));
         }
       },
       onRaveState: (incoming) => {
+        // If another peer started sharing, stop our own local capture so sharers don't clash
+        if (
+          incoming.active &&
+          incoming.sharerPeerId &&
+          incoming.sharerPeerId !== localPeerIdRef.current &&
+          localCinemaStreamRef.current
+        ) {
+          stopLocalCinemaCaptureOnly();
+        }
+
+        const latencySec = incoming.playing
+          ? Math.max(0, (Date.now() - incoming.updatedAt) / 1000)
+          : 0;
+        const targetTime = Math.max(0, incoming.currentTime + latencySec);
+
+        // Re-anchor subtitle clock on every state transition so viewers never drift after pause/seek
+        setSubClockBase(targetTime);
+        setSubClockSetAt(Date.now());
+        setMediaTime(targetTime);
+        mediaTimeRef.current = targetTime;
+
         setRave(incoming);
         setTabFrozenPaused(incoming.sourceType === "tab" && !incoming.playing);
-        // Sync YouTube or Direct players to incoming clock with drift compensation
+
         if (incoming.active && incoming.sourceType === "youtube" && ytRef.current) {
-          const latencySec = incoming.playing ? (Date.now() - incoming.updatedAt) / 1000 : 0;
-          const targetTime = Math.max(0, incoming.currentTime + latencySec);
           const localTime = ytRef.current.getCurrentTime();
-          if (Math.abs(localTime - targetTime) > 1.2) {
+          if (Math.abs(localTime - targetTime) > 1.3) {
             ytRef.current.seekTo(targetTime);
           }
           if (incoming.playing) ytRef.current.play();
           else ytRef.current.pause();
-        } else if (incoming.active && incoming.sourceType === "direct" && directVideoRef.current) {
-          const latencySec = incoming.playing ? (Date.now() - incoming.updatedAt) / 1000 : 0;
-          const targetTime = Math.max(0, incoming.currentTime + latencySec);
-          if (Math.abs(directVideoRef.current.currentTime - targetTime) > 1.2) {
+        } else if (
+          incoming.active &&
+          incoming.sourceType === "direct" &&
+          directVideoRef.current
+        ) {
+          if (Math.abs(directVideoRef.current.currentTime - targetTime) > 1.3) {
             directVideoRef.current.currentTime = targetTime;
           }
-          if (incoming.playing) directVideoRef.current.play().catch(() => {});
-          else directVideoRef.current.pause();
+          if (incoming.playing) {
+            directVideoRef.current
+              .play()
+              .then(() => setDirectAutoplayBlocked(false))
+              .catch(() => setDirectAutoplayBlocked(true));
+          } else {
+            directVideoRef.current.pause();
+          }
         }
       },
       onRaveCommand: (cmd) => {
-        executePlaybackAction(cmd.action, cmd.value, true, cmd.senderName);
+        executePlaybackRef.current(cmd.action, cmd.value, true, cmd.senderName);
       },
       onSubtitlesSync: (payload) => {
         if (!payload) {
@@ -897,15 +1130,28 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
     });
     meshRef.current = mesh;
 
-    // Acquire local camera & mic cleanly (non-blocking if denied!)
+    // Resume all Web Audio contexts on first pointer or key interaction
+    const onGestureUnlock = () => {
+      mixer.resume();
+      micMeterRef.current?.resume();
+    };
+    window.addEventListener("pointerdown", onGestureUnlock, { passive: true });
+    window.addEventListener("keydown", onGestureUnlock, { passive: true });
+
     let mounted = true;
     let activeLocalStream: MediaStream | null = null;
 
     const initMediaAndConnect = async () => {
       await Promise.resolve();
-      if (mounted) setDisplayName(savedName);
-      try {
-        if (navigator.mediaDevices?.getUserMedia) {
+      if (!mounted) return;
+      setDisplayName(savedName);
+      setCanShareTab(supportsDisplay);
+
+      let gotAudio = false;
+      let gotVideo = false;
+
+      if (navigator.mediaDevices?.getUserMedia) {
+        try {
           activeLocalStream = await navigator.mediaDevices.getUserMedia({
             audio: {
               echoCancellation: true,
@@ -919,23 +1165,35 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
               frameRate: { ideal: 24, max: 30 },
             },
           });
-        }
-      } catch {
-        // Fallback: try audio-only if camera is absent or busy
-        try {
-          activeLocalStream = await navigator.mediaDevices.getUserMedia({
-            audio: {
-              echoCancellation: true,
-              noiseSuppression: true,
-              autoGainControl: true,
-            },
-            video: false,
-          });
-          if (mounted) setCamOn(false);
+          gotAudio = activeLocalStream.getAudioTracks().length > 0;
+          gotVideo = activeLocalStream.getVideoTracks().length > 0;
         } catch {
-          if (mounted) {
-            setMicOn(false);
-            setCamOn(false);
+          // Try audio-only fallback
+          try {
+            activeLocalStream = await navigator.mediaDevices.getUserMedia({
+              audio: {
+                echoCancellation: true,
+                noiseSuppression: true,
+                autoGainControl: true,
+              },
+              video: false,
+            });
+            gotAudio = activeLocalStream.getAudioTracks().length > 0;
+          } catch {
+            // Try video-only fallback (e.g., PC with webcam but no mic)
+            try {
+              activeLocalStream = await navigator.mediaDevices.getUserMedia({
+                audio: false,
+                video: {
+                  facingMode: "user",
+                  width: { ideal: 640, max: 1280 },
+                  height: { ideal: 480, max: 720 },
+                },
+              });
+              gotVideo = activeLocalStream.getVideoTracks().length > 0;
+            } catch {
+              activeLocalStream = null;
+            }
           }
         }
       }
@@ -945,84 +1203,114 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
         return;
       }
 
+      setMicOn(gotAudio);
+      setCamOn(gotVideo);
+
       if (activeLocalStream) {
+        localStreamRef.current = activeLocalStream;
         setLocalStream(activeLocalStream);
-        micMeterRef.current = new VoiceActivityMeter(activeLocalStream, (_lvl, speaking) => {
-          setLocalSpeaking(speaking);
-          mesh.updateLocalProfile({ speaking });
-        });
+        if (gotAudio) {
+          micMeterRef.current = new VoiceActivityMeter(
+            activeLocalStream,
+            (speaking) => {
+              setLocalSpeaking(speaking);
+              mesh.updateLocalProfile({ speaking });
+            }
+          );
+        }
       }
 
-      await mesh.connect(activeLocalStream);
+      await mesh.connect(activeLocalStream, {
+        micOn: gotAudio,
+        camOn: gotVideo,
+      });
     };
 
     initMediaAndConnect();
 
     return () => {
       mounted = false;
+      window.removeEventListener("pointerdown", onGestureUnlock);
+      window.removeEventListener("keydown", onGestureUnlock);
       unsubBridgeConn();
       unsubBridgeState();
       bridge.destroy();
       mixer.destroy();
       voiceEngine.destroy();
       detectorRef.current?.destroy();
+      detectorRef.current = null;
       micMeterRef.current?.destroy();
+      micMeterRef.current = null;
+      if (localCinemaStreamRef.current) {
+        localCinemaStreamRef.current.getTracks().forEach((t) => t.stop());
+        localCinemaStreamRef.current = null;
+      }
+      if (localStreamRef.current) {
+        localStreamRef.current.getTracks().forEach((t) => t.stop());
+        localStreamRef.current = null;
+      }
       mesh.destroy();
-      activeLocalStream?.getTracks().forEach((t) => t.stop());
       if (localObjectUrlRef.current) {
         URL.revokeObjectURL(localObjectUrlRef.current);
+        localObjectUrlRef.current = null;
       }
+      // Reset state cleanly for Next.js 16 Activity cacheComponents preservation
+      setPeers([]);
+      setRave(INITIAL_RAVE_STATE);
+      setLocalStream(null);
+      setLocalCinemaStream(null);
+      setRemoteCinemaStream(null);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [normalizedCode]);
 
-  // Auto-launch YouTube if ?yt= query param was provided from lobby
+  // Auto-launch YouTube if ?yt= query param was provided from lobby, then strip param from URL
   const ytQueryParam = searchParams.get("yt");
   const ytLaunchedRef = useRef(false);
   useEffect(() => {
     if (ytQueryParam && !ytLaunchedRef.current && localPeerId) {
       ytLaunchedRef.current = true;
       handleStartYouTube(ytQueryParam);
+      if (typeof window !== "undefined") {
+        window.history.replaceState({}, "", `/room/${normalizedCode}`);
+      }
     }
-  }, [ytQueryParam, localPeerId, handleStartYouTube]);
+  }, [ytQueryParam, localPeerId, handleStartYouTube, normalizedCode]);
 
-  // High-precision Subtitle Clock loop (updates active subtitle cue smoothly without lag)
+  // Subtitle cue lookup loop (only updates state when cue text actually changes!)
   useEffect(() => {
-    if (!subEnabled) {
-      return;
-    }
+    if (!subEnabled) return;
 
     const timer = window.setInterval(() => {
       let currentT = mediaTimeRef.current;
 
       if (raveRef.current.sourceType === "tab") {
-        // Free-running clock anchored to last Voice Sync lock or Tab Bridge state
         if (subClockSetAt > 0) {
           const elapsed = raveRef.current.playing
             ? (Date.now() - subClockSetAt) / 1000
             : 0;
-          currentT = subClockBase + elapsed;
-          setMediaTime(currentT);
+          currentT = Math.max(0, subClockBase + elapsed);
           mediaTimeRef.current = currentT;
         }
       } else if (
-        (raveRef.current.sourceType === "direct" || raveRef.current.sourceType === "local") &&
+        (raveRef.current.sourceType === "direct" ||
+          raveRef.current.sourceType === "local") &&
         directVideoRef.current
       ) {
         currentT = directVideoRef.current.currentTime;
         mediaTimeRef.current = currentT;
       }
 
+      let nextText = "";
       if (subCues.length > 0) {
         const cue = findActiveCue(subCues, currentT + subOffset);
-        setActiveCueText(cue ? cue.text : "");
+        nextText = cue ? cue.text : "";
       } else if (voiceSyncEnabled && voiceSyncState.liveCaption) {
-        // Show live AI captions from whisper-tiny.en when no SRT file is loaded
-        setActiveCueText(voiceSyncState.liveCaption);
-      } else {
-        setActiveCueText("");
+        nextText = voiceSyncState.liveCaption;
       }
-    }, 90);
+
+      setActiveCueText((prev) => (prev === nextText ? prev : nextText));
+    }, 120);
 
     return () => clearInterval(timer);
   }, [
@@ -1035,42 +1323,114 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
     voiceSyncState.liveCaption,
   ]);
 
-  // Toggle Mic / Cam cleanly
-  const toggleMic = useCallback(() => {
-    const next = !micOn;
-    localStream?.getAudioTracks().forEach((t) => {
-      t.enabled = next;
-    });
-    setMicOn(next);
-    meshRef.current?.updateLocalProfile({ micOn: next });
-  }, [localStream, micOn]);
+  // Toggle Mic (supports acquiring mic late if initially unavailable!)
+  const toggleMic = useCallback(async () => {
+    const existingAudio = localStreamRef.current
+      ?.getAudioTracks()
+      .find((t) => t.readyState === "live");
 
-  const toggleCam = useCallback(() => {
-    const next = !camOn;
-    localStream?.getVideoTracks().forEach((t) => {
-      t.enabled = next;
-    });
-    setCamOn(next);
-    meshRef.current?.updateLocalProfile({ camOn: next });
-  }, [localStream, camOn]);
+    if (existingAudio) {
+      const next = !micOn;
+      existingAudio.enabled = next;
+      setMicOn(next);
+      meshRef.current?.updateLocalProfile({ micOn: next });
+      return;
+    }
+
+    if (!micOn && navigator.mediaDevices?.getUserMedia) {
+      try {
+        const s = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+        const newTrack = s.getAudioTracks()[0];
+        if (newTrack) {
+          const updated = new MediaStream([
+            ...(localStreamRef.current?.getVideoTracks() || []),
+            newTrack,
+          ]);
+          localStreamRef.current = updated;
+          setLocalStream(updated);
+          await meshRef.current?.replaceOutboundTrack("audio", newTrack);
+          micMeterRef.current?.destroy();
+          micMeterRef.current = new VoiceActivityMeter(updated, (speaking) => {
+            setLocalSpeaking(speaking);
+            meshRef.current?.updateLocalProfile({ speaking });
+          });
+          setMicOn(true);
+          meshRef.current?.updateLocalProfile({ micOn: true });
+        }
+      } catch {
+        showToast("Microphone permission denied or unavailable.");
+      }
+    }
+  }, [micOn, showToast]);
+
+  // Toggle Camera (supports acquiring camera late if initially unavailable!)
+  const toggleCam = useCallback(async () => {
+    const existingVideo = localStreamRef.current
+      ?.getVideoTracks()
+      .find((t) => t.readyState === "live");
+
+    if (existingVideo) {
+      const next = !camOn;
+      existingVideo.enabled = next;
+      setCamOn(next);
+      meshRef.current?.updateLocalProfile({ camOn: next });
+      return;
+    }
+
+    if (!camOn && navigator.mediaDevices?.getUserMedia) {
+      try {
+        const s = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: "user",
+            width: { ideal: 640, max: 1280 },
+            height: { ideal: 480, max: 720 },
+            frameRate: { ideal: 24, max: 30 },
+          },
+        });
+        const newTrack = s.getVideoTracks()[0];
+        if (newTrack) {
+          const updated = new MediaStream([
+            ...(localStreamRef.current?.getAudioTracks() || []),
+            newTrack,
+          ]);
+          localStreamRef.current = updated;
+          setLocalStream(updated);
+          await meshRef.current?.replaceOutboundTrack("video", newTrack);
+          setCamOn(true);
+          meshRef.current?.updateLocalProfile({ camOn: true });
+        }
+      } catch {
+        showToast("Camera permission denied or unavailable.");
+      }
+    }
+  }, [camOn, showToast]);
 
   // Toggle In-Browser Tiny Voice Model Sync
   const handleToggleVoiceSync = useCallback(() => {
-    const targetStream =
-      activeCinemaStream ||
-      (directVideoRef.current &&
-      "captureStream" in directVideoRef.current
-        ? (
-            directVideoRef.current as HTMLVideoElement & {
-              captureStream: () => MediaStream;
-            }
-          ).captureStream()
-        : null);
-
     if (voiceSyncEnabled) {
       voiceEngineRef.current?.stop();
       setVoiceSyncEnabled(false);
       return;
+    }
+
+    let targetStream: MediaStream | null = activeCinemaStream;
+    if (!targetStream && directVideoRef.current) {
+      try {
+        const vid = directVideoRef.current as HTMLVideoElement & {
+          captureStream?: () => MediaStream;
+        };
+        if (vid.captureStream) {
+          targetStream = vid.captureStream();
+        }
+      } catch {
+        targetStream = null;
+      }
     }
 
     if (!targetStream || targetStream.getAudioTracks().length === 0) {
@@ -1085,7 +1445,6 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
     showToast("Starting on-device Whisper-Tiny voice subtitle sync...");
   }, [activeCinemaStream, showToast, voiceSyncEnabled]);
 
-  // Load subtitles from Online Directory or Local File and broadcast to entire room
   const handleLoadSubtitles = useCallback(
     (cues: SubtitleCue[], title: string, langName: string) => {
       const now = Date.now();
@@ -1113,7 +1472,6 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
 
       showToast(`Loaded "${title}" (${cues.length} cues) for everyone`);
 
-      // Automatically offer/start voice sync if sharing a tab with audio!
       if (
         raveRef.current.sourceType === "tab" &&
         activeCinemaStream &&
@@ -1178,25 +1536,31 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
   }, []);
 
   useEffect(() => {
-    const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    const onFsChange = () =>
+      setIsFullscreen(Boolean(document.fullscreenElement));
     document.addEventListener("fullscreenchange", onFsChange);
     return () => document.removeEventListener("fullscreenchange", onFsChange);
   }, []);
 
-  // Auto-hide Cinema HUD on mouse idle during playback
   const bumpControls = useCallback(() => {
     setControlsVisible(true);
     if (idleTimerRef.current) clearTimeout(idleTimerRef.current);
-    if (raveRef.current.active && raveRef.current.playing && !showSubDrawer && !showChatDrawer) {
+    if (
+      raveRef.current.active &&
+      raveRef.current.playing &&
+      !showSubDrawer &&
+      !showChatDrawer
+    ) {
       idleTimerRef.current = window.setTimeout(() => {
         setControlsVisible(false);
       }, 3400);
     }
   }, [showChatDrawer, showSubDrawer]);
 
-  // Keyboard shortcuts for cinema speed
+  // Keyboard shortcuts (guarded against Ctrl/Cmd/Alt so Ctrl+C / Ctrl+V still work!)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA") return;
 
@@ -1213,10 +1577,16 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
         toggleFullscreen();
       } else if (e.key === "ArrowUp" && raveRef.current.active) {
         e.preventDefault();
-        triggerRaveAction("volume", Math.min(2, Number((movieVolume + 0.1).toFixed(2))));
+        triggerRaveAction(
+          "volume",
+          Math.min(2, Number((movieVolume + 0.1).toFixed(2)))
+        );
       } else if (e.key === "ArrowDown" && raveRef.current.active) {
         e.preventDefault();
-        triggerRaveAction("volume", Math.max(0, Number((movieVolume - 0.1).toFixed(2))));
+        triggerRaveAction(
+          "volume",
+          Math.max(0, Number((movieVolume - 0.1).toFixed(2)))
+        );
       } else if (e.key === "ArrowRight" && raveRef.current.active) {
         triggerRaveAction("seekDelta", 10);
       } else if (e.key === "ArrowLeft" && raveRef.current.active) {
@@ -1227,9 +1597,12 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [movieVolume, toggleCam, toggleFullscreen, toggleMic, triggerRaveAction]);
 
-  // Stream Local Movie File to all peers via video.captureStream(60) when ready
   const handleLocalVideoCanPlay = () => {
-    if (rave.sourceType !== "local" || !directVideoRef.current || localCinemaStream) {
+    if (
+      rave.sourceType !== "local" ||
+      !directVideoRef.current ||
+      localCinemaStreamRef.current
+    ) {
       return;
     }
     const vid = directVideoRef.current as HTMLVideoElement & {
@@ -1240,10 +1613,11 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
     if (captureFn) {
       try {
         const stream = captureFn.call(vid, 60);
+        localCinemaStreamRef.current = stream;
         setLocalCinemaStream(stream);
         meshRef.current?.startCinemaStreamBroadcast(stream);
       } catch {
-        // Fallback: local playback only
+        showToast("Could not capture local movie stream in this browser.");
       }
     }
   };
@@ -1251,8 +1625,10 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
   const totalParticipants = 1 + peers.length;
   const gridColsClass = useMemo(() => {
     if (totalParticipants === 1) return "grid-cols-1 max-w-3xl mx-auto";
-    if (totalParticipants === 2) return "grid-cols-1 md:grid-cols-2 max-w-5xl mx-auto";
-    if (totalParticipants <= 4) return "grid-cols-1 sm:grid-cols-2 max-w-5xl mx-auto";
+    if (totalParticipants === 2)
+      return "grid-cols-1 md:grid-cols-2 max-w-5xl mx-auto";
+    if (totalParticipants <= 4)
+      return "grid-cols-1 sm:grid-cols-2 max-w-5xl mx-auto";
     return "grid-cols-2 lg:grid-cols-3";
   }, [totalParticipants]);
 
@@ -1273,10 +1649,21 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
     <div
       ref={stageContainerRef}
       onMouseMove={bumpControls}
-      onClick={() => mixerRef.current?.resume()}
-      className="relative h-screen w-screen overflow-hidden bg-[#08090B] flex flex-col select-none"
+      onClick={unlockAllAudio}
+      className="relative h-dvh w-screen overflow-hidden bg-[#08090B] flex flex-col select-none"
     >
-      {/* Dynamic Ambilight Glow (GPU composited, only visible in Rave Cinema Mode) */}
+      {/* Always-mounted remote voice audio elements (never unmounted when rail hides!) */}
+      {peers.map((peer) => (
+        <PeerAudioSink
+          key={`audio-${peer.peerId}`}
+          stream={peer.callStream}
+          volume={voiceVolume}
+          unlockTrigger={audioUnlockTick}
+          onAutoplayBlocked={handleAutoplayBlocked}
+        />
+      ))}
+
+      {/* Dynamic Ambilight Glow (Rave Cinema Mode) */}
       {rave.active && (
         <div
           aria-hidden="true"
@@ -1289,25 +1676,24 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
 
       {/* Top HUD Header */}
       <header
-        className={`relative z-30 h-14 px-4 flex items-center justify-between gap-3 border-b border-white/[0.07] bg-[#08090B]/85 backdrop-blur-md transition-opacity duration-300 ${
-          rave.active && !controlsVisible ? "opacity-0 pointer-events-none" : "opacity-100"
+        className={`relative z-30 h-14 px-3 sm:px-4 flex items-center justify-between gap-2 border-b border-white/[0.07] bg-[#08090B]/85 backdrop-blur-md transition-opacity duration-300 shrink-0 ${
+          rave.active && !controlsVisible
+            ? "opacity-0 pointer-events-none"
+            : "opacity-100"
         }`}
       >
-        <div className="flex items-center gap-3 min-w-0">
+        <div className="flex items-center gap-2 sm:gap-3 min-w-0">
           <div className="w-7 h-7 rounded-lg bg-amber-500 text-[#08090B] flex items-center justify-center shrink-0">
             <Film className="w-3.5 h-3.5 stroke-[2.5]" />
           </div>
-          <span
-            className="text-sm font-extrabold tracking-[0.14em] uppercase hidden sm:inline"
-            style={{ fontFamily: "var(--font-display)" }}
-          >
-            KINO
+          <span className="text-sm font-medium tracking-[0.16em] uppercase hidden sm:inline">
+            Kino
           </span>
 
           <button
             type="button"
             onClick={handleCopyInvite}
-            className="h-8 px-2.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.09] flex items-center gap-2 text-xs font-mono text-zinc-200 cursor-pointer transition-colors"
+            className="h-8 px-2.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.09] flex items-center gap-1.5 text-xs font-mono text-zinc-200 cursor-pointer transition-colors"
             title="Copy invite link"
           >
             <span>{normalizedCode}</span>
@@ -1331,9 +1717,18 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
           )}
         </div>
 
-        {/* Center/Right Telemetry + Quick Drawers */}
-        <div className="flex items-center gap-2">
-          {/* Live WebRTC Latency & Codec Pill */}
+        <div className="flex items-center gap-1.5 sm:gap-2">
+          {audioBlocked && peers.length > 0 && (
+            <button
+              type="button"
+              onClick={unlockAllAudio}
+              className="h-8 px-2.5 rounded-lg bg-amber-500 text-[#09090B] text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+            >
+              <Volume2 className="w-3.5 h-3.5" />
+              <span>Tap for audio</span>
+            </button>
+          )}
+
           <div
             className="hidden lg:flex items-center gap-2 px-2.5 h-8 rounded-lg bg-white/[0.03] border border-white/[0.07] text-[11px] font-mono text-zinc-400"
             title={connDetail}
@@ -1361,7 +1756,6 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
             )}
           </div>
 
-          {/* Voice Sync Status Pill */}
           {voiceSyncEnabled && (
             <button
               type="button"
@@ -1430,18 +1824,18 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
         </div>
       </header>
 
-      {/* Main Workspace: Either Rave Cinema Stage OR Standard Call Grid */}
+      {/* Main Workspace */}
       <main className="relative flex-1 min-h-0 flex overflow-hidden">
         {rave.active ? (
-          /* ================= RAVE CINEMA MODE ================= */
-          <div className="flex-1 min-w-0 flex relative">
+          <div className="flex-1 min-w-0 flex flex-col md:flex-row relative">
             {/* Cinema Projection Screen */}
-            <div className="relative flex-1 bg-black flex items-center justify-center overflow-hidden">
+            <div className="relative flex-1 min-h-0 bg-black flex items-center justify-center overflow-hidden">
               {rave.sourceType === "youtube" ? (
                 <YouTubeStage
                   ref={ytRef}
                   videoId={rave.sourceUrl}
                   playing={rave.playing}
+                  initialTime={subClockBase}
                   volume={movieVolume}
                   muted={movieMuted}
                   onUserPlaybackEvent={(isPlaying, currentTime) => {
@@ -1468,6 +1862,7 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
                   autoPlay
                   playsInline
                   onCanPlay={handleLocalVideoCanPlay}
+                  onPlay={() => setDirectAutoplayBlocked(false)}
                   onTimeUpdate={(e) => {
                     const t = e.currentTarget.currentTime;
                     const d = e.currentTarget.duration;
@@ -1478,17 +1873,15 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
                   className="w-full h-full object-contain bg-black"
                 />
               ) : (
-                /* Shared Browser Tab OR Remote Local-File P2P Cinema Stream */
                 <video
                   ref={cinemaVideoRef}
                   autoPlay
                   playsInline
-                  muted={Boolean(localCinemaStream) || Boolean(remoteCinemaStream)}
+                  muted
                   className="w-full h-full object-contain bg-black"
                 />
               )}
 
-              {/* Tab Detection Scanning Badge */}
               {rave.sourceType === "tab" &&
                 localCinemaStream &&
                 !rave.hasVideoDetected && (
@@ -1498,7 +1891,6 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
                   </div>
                 )}
 
-              {/* Detected Video Badge */}
               {rave.sourceType === "tab" &&
                 rave.hasVideoDetected &&
                 controlsVisible && (
@@ -1512,6 +1904,7 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
                     {!bridgeConnected && localCinemaStream && (
                       <a
                         href="/api/extension"
+                        download="kino-tab-bridge-extension.zip"
                         className="px-2.5 py-1 rounded-lg bg-black/70 hover:bg-black/90 backdrop-blur-md border border-amber-500/30 text-[11px] font-mono text-amber-300 flex items-center gap-1.5"
                       >
                         <Download className="w-3 h-3" />
@@ -1521,27 +1914,37 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
                   </div>
                 )}
 
-              {/* Synced Pause Overlay for Tab Share */}
-              {tabFrozenPaused && rave.sourceType === "tab" && (
+              {((tabFrozenPaused && rave.sourceType === "tab") ||
+                directAutoplayBlocked) && (
                 <div className="absolute inset-0 z-20 bg-black/45 backdrop-blur-[2px] flex flex-col items-center justify-center gap-3">
                   <button
                     type="button"
-                    onClick={() => triggerRaveAction("play")}
+                    onClick={() => {
+                      if (directAutoplayBlocked && directVideoRef.current) {
+                        directVideoRef.current
+                          .play()
+                          .then(() => setDirectAutoplayBlocked(false))
+                          .catch(() => {});
+                      } else {
+                        triggerRaveAction("play");
+                      }
+                    }}
                     className="w-16 h-16 rounded-full bg-amber-500 hover:bg-amber-400 text-[#08090B] flex items-center justify-center shadow-[0_0_40px_rgba(245,158,11,0.45)] cursor-pointer transition-transform hover:scale-105"
                   >
                     <Play className="w-7 h-7 fill-current ml-0.5" />
                   </button>
                   <p className="text-xs font-mono text-zinc-200 bg-black/70 px-3 py-1 rounded-full border border-white/10">
-                    Paused in call · Click or press Space to resume
+                    {directAutoplayBlocked
+                      ? "Tap to start playback"
+                      : "Paused in call · Click or press Space to resume"}
                   </p>
                 </div>
               )}
 
-              {/* Cinema Subtitle Overlay */}
               {subEnabled && activeCueText && (
                 <div
                   aria-live="polite"
-                  className="pointer-events-none absolute inset-x-4 bottom-24 z-20 flex justify-center"
+                  className="pointer-events-none absolute inset-x-4 bottom-16 md:bottom-24 z-20 flex justify-center"
                 >
                   <div
                     className={`max-w-3xl px-4 py-2 rounded-xl bg-black/78 backdrop-blur-sm text-white text-center font-medium leading-snug whitespace-pre-line shadow-lg border border-white/[0.06] ${subtitleSizeClass}`}
@@ -1551,7 +1954,6 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
                 </div>
               )}
 
-              {/* Floating Emoji Reactions */}
               <div className="pointer-events-none absolute inset-0 z-20 overflow-hidden">
                 {reactions.map((rx) => (
                   <div
@@ -1568,10 +1970,10 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
               </div>
             </div>
 
-            {/* Collapsible Floating Participant Side Rail */}
+            {/* Responsive Participant Strip: horizontal on mobile, side rail on md+ */}
             {showParticipantsStrip && (
-              <aside className="hidden md:flex w-64 lg:w-72 shrink-0 border-l border-white/[0.08] bg-[#0B0D11]/95 flex-col p-3 gap-2.5 overflow-y-auto">
-                <div className="flex items-center justify-between px-1 pb-1">
+              <aside className="flex md:w-64 lg:w-72 shrink-0 border-t md:border-t-0 md:border-l border-white/[0.08] bg-[#0B0D11]/95 flex-row md:flex-col p-2 md:p-3 gap-2 md:gap-2.5 overflow-x-auto md:overflow-y-auto">
+                <div className="hidden md:flex items-center justify-between px-1 pb-1">
                   <span className="text-[11px] font-mono uppercase tracking-wider text-zinc-500">
                     In theatre ({totalParticipants})
                   </span>
@@ -1582,115 +1984,123 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
                   )}
                 </div>
 
-                <VideoTile
-                  stream={localStream}
-                  name={displayName}
-                  isLocal
-                  isHost={isHost}
-                  micOn={micOn}
-                  camOn={camOn}
-                  speaking={localSpeaking}
-                  compact
-                />
-
-                {peers.map((peer) => (
+                <div className="w-32 md:w-full shrink-0">
                   <VideoTile
-                    key={peer.peerId}
-                    stream={peer.callStream}
-                    name={peer.profile.name}
-                    isHost={peer.profile.isHost}
-                    micOn={peer.profile.micOn}
-                    camOn={peer.profile.camOn}
-                    speaking={peer.profile.speaking}
-                    rttMs={peer.rttMs}
-                    iceStatus={peer.iceStatus}
-                    voiceVolume={voiceVolume}
+                    stream={localStream}
+                    name={displayName}
+                    isLocal
+                    isHost={isHost}
+                    micOn={micOn}
+                    camOn={camOn}
+                    speaking={localSpeaking}
                     compact
                   />
+                </div>
+
+                {peers.map((peer) => (
+                  <div key={peer.peerId} className="w-32 md:w-full shrink-0">
+                    <VideoTile
+                      stream={peer.callStream}
+                      name={peer.profile.name}
+                      isHost={peer.profile.isHost}
+                      micOn={peer.profile.micOn}
+                      camOn={peer.profile.camOn}
+                      speaking={peer.profile.speaking}
+                      rttMs={peer.rttMs}
+                      iceStatus={peer.iceStatus}
+                      compact
+                    />
+                  </div>
                 ))}
               </aside>
             )}
           </div>
         ) : (
-          /* ================= STANDARD VIDEO CALL GRID ================= */
-          <div className="flex-1 p-4 sm:p-6 flex flex-col items-center justify-center overflow-y-auto">
-            <div className={`w-full grid gap-4 ${gridColsClass}`}>
-              <div className="aspect-video">
-                <VideoTile
-                  stream={localStream}
-                  name={displayName}
-                  isLocal
-                  isHost={isHost}
-                  micOn={micOn}
-                  camOn={camOn}
-                  speaking={localSpeaking}
-                />
-              </div>
-
-              {peers.map((peer) => (
-                <div key={peer.peerId} className="aspect-video">
+          /* Standard Video Call Grid (my-auto avoids clipping top tile on mobile overflow) */
+          <div className="flex-1 p-3 sm:p-6 flex flex-col overflow-y-auto">
+            <div className="my-auto w-full flex flex-col items-center">
+              <div className={`w-full grid gap-3 sm:gap-4 ${gridColsClass}`}>
+                <div className="aspect-video">
                   <VideoTile
-                    stream={peer.callStream}
-                    name={peer.profile.name}
-                    isHost={peer.profile.isHost}
-                    micOn={peer.profile.micOn}
-                    camOn={peer.profile.camOn}
-                    speaking={peer.profile.speaking}
-                    rttMs={peer.rttMs}
-                    iceStatus={peer.iceStatus}
-                    voiceVolume={voiceVolume}
+                    stream={localStream}
+                    name={displayName}
+                    isLocal
+                    isHost={isHost}
+                    micOn={micOn}
+                    camOn={camOn}
+                    speaking={localSpeaking}
                   />
                 </div>
-              ))}
-            </div>
 
-            {peers.length === 0 && (
-              <div className="mt-6 flex flex-col sm:flex-row items-center gap-3 px-4 py-3 rounded-2xl bg-[#101216] border border-white/[0.08] text-xs text-zinc-400">
-                <span>
-                  Room <strong className="font-mono text-white">{normalizedCode}</strong> is ready. Share the link or start watching right now.
-                </span>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={handleCopyInvite}
-                    className="h-8 px-3 rounded-lg bg-white/[0.07] hover:bg-white/[0.12] text-white font-medium flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <Copy className="w-3.5 h-3.5" />
-                    {copiedLink ? "Copied!" : "Copy link"}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleStartTabShare}
-                    className="h-8 px-3 rounded-lg bg-amber-500 hover:bg-amber-400 text-[#08090B] font-semibold flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <MonitorPlay className="w-3.5 h-3.5" />
-                    Share Netflix / YouTube tab
-                  </button>
-                </div>
+                {peers.map((peer) => (
+                  <div key={peer.peerId} className="aspect-video">
+                    <VideoTile
+                      stream={peer.callStream}
+                      name={peer.profile.name}
+                      isHost={peer.profile.isHost}
+                      micOn={peer.profile.micOn}
+                      camOn={peer.profile.camOn}
+                      speaking={peer.profile.speaking}
+                      rttMs={peer.rttMs}
+                      iceStatus={peer.iceStatus}
+                    />
+                  </div>
+                ))}
               </div>
-            )}
+
+              {peers.length === 0 && (
+                <div className="mt-5 flex flex-col sm:flex-row items-center gap-3 px-4 py-3 rounded-2xl bg-[#101216] border border-white/[0.08] text-xs text-zinc-400">
+                  <span>
+                    Room{" "}
+                    <strong className="font-mono text-white">
+                      {normalizedCode}
+                    </strong>{" "}
+                    is ready. Share the link or start watching.
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleCopyInvite}
+                      className="h-8 px-3 rounded-lg bg-white/[0.07] hover:bg-white/[0.12] text-white font-medium flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                      {copiedLink ? "Copied!" : "Copy link"}
+                    </button>
+                    {canShareTab && (
+                      <button
+                        type="button"
+                        onClick={handleStartTabShare}
+                        className="h-8 px-3 rounded-lg bg-amber-500 hover:bg-amber-400 text-[#08090B] font-semibold flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <MonitorPlay className="w-3.5 h-3.5" />
+                        Share tab
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
         )}
       </main>
 
-      {/* Toast Notification */}
       {toast && (
-        <div className="fixed top-18 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-xl bg-[#14171D]/95 border border-amber-500/35 text-xs font-medium text-amber-100 shadow-2xl backdrop-blur-md">
+        <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 max-w-[90vw] px-4 py-2 rounded-xl bg-[#14171D]/95 border border-amber-500/35 text-xs font-medium text-amber-100 shadow-2xl backdrop-blur-md text-center">
           {toast}
         </div>
       )}
 
-      {/* Bottom Control Deck (Rave Playback + Volume Mixer + Call Controls) */}
+      {/* Bottom Control Deck */}
       <footer
-        className={`relative z-30 border-t border-white/[0.08] bg-[#0D1015]/92 backdrop-blur-xl transition-opacity duration-300 ${
-          rave.active && !controlsVisible ? "opacity-0 pointer-events-none" : "opacity-100"
+        className={`relative z-30 border-t border-white/[0.08] bg-[#0D1015]/92 backdrop-blur-xl transition-opacity duration-300 shrink-0 pb-[env(safe-area-inset-bottom)] ${
+          rave.active && !controlsVisible
+            ? "opacity-0 pointer-events-none"
+            : "opacity-100"
         }`}
       >
-        {/* Rave Playback & Dual Audio Mixer Bar (shown automatically in Cinema Mode!) */}
         {rave.active && (
-          <div className="px-4 pt-2.5 pb-2 border-b border-white/[0.06] flex flex-wrap items-center justify-between gap-3">
-            {/* Left: Play / Pause / Seek ±10s + Timecode */}
-            <div className="flex items-center gap-2">
+          <div className="px-3 sm:px-4 pt-2 pb-2 border-b border-white/[0.06] flex flex-wrap items-center justify-between gap-2 sm:gap-3">
+            <div className="flex items-center gap-1.5 sm:gap-2">
               <button
                 type="button"
                 onClick={() => triggerRaveAction("toggle")}
@@ -1722,15 +2132,14 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
                 <RotateCw className="w-3.5 h-3.5" />
               </button>
 
-              <span className="text-xs font-mono text-zinc-300 px-1.5 tabular-nums">
+              <span className="text-xs font-mono text-zinc-300 px-1 tabular-nums">
                 {formatTimecode(mediaTime)}
                 {mediaDuration > 0 ? ` / ${formatTimecode(mediaDuration)}` : ""}
               </span>
             </div>
 
-            {/* Center: Scrub Bar (for YouTube / Direct / Local) OR Quick Reactions */}
             {mediaDuration > 0 ? (
-              <div className="flex-1 min-w-[140px] max-w-md flex items-center">
+              <div className="flex-1 min-w-[120px] max-w-md flex items-center">
                 <input
                   type="range"
                   aria-label="Seek timeline"
@@ -1759,9 +2168,8 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
               </div>
             )}
 
-            {/* Right: Movie Volume (0-200% boost!) + Voice Volume + Auto-Duck */}
-            <div className="flex flex-wrap items-center gap-3">
-              <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 sm:gap-3">
+              <div className="flex items-center gap-1.5 sm:gap-2">
                 <button
                   type="button"
                   onClick={() => setMovieMuted((m) => !m)}
@@ -1788,7 +2196,7 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
                     setMovieMuted(v === 0);
                     triggerRaveAction("volume", v);
                   }}
-                  className="w-20 sm:w-24 kino-slider"
+                  className="w-16 sm:w-24 kino-slider"
                 />
                 <span className="text-[11px] font-mono text-zinc-400 w-9 tabular-nums">
                   {movieMuted ? "0%" : `${Math.round(movieVolume * 100)}%`}
@@ -1824,9 +2232,8 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
           </div>
         )}
 
-        {/* Primary Call & Watch Actions Bar */}
-        <div className="px-4 h-16 flex items-center justify-between gap-2">
-          {/* Left: Reactions (always handy on smaller screens too) */}
+        {/* Primary Call & Watch Dock (fits cleanly on 375px mobile screens) */}
+        <div className="px-2 sm:px-4 h-16 flex items-center justify-between gap-1.5">
           <div className="hidden md:flex items-center gap-1">
             {REACTIONS.slice(0, 4).map((emoji) => (
               <button
@@ -1840,69 +2247,76 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
             ))}
           </div>
 
-          {/* Center: Core Call & Cinema Dock */}
-          <div className="flex items-center gap-2 mx-auto">
+          <div className="flex items-center gap-1.5 sm:gap-2 mx-auto">
             <button
               type="button"
               onClick={toggleMic}
-              className={`h-11 px-3.5 rounded-xl flex items-center gap-2 text-xs font-medium cursor-pointer transition-colors ${
+              className={`h-11 px-3 sm:px-3.5 rounded-xl flex items-center gap-2 text-xs font-medium cursor-pointer transition-colors ${
                 micOn
                   ? "bg-white/[0.08] hover:bg-white/[0.14] text-white"
                   : "bg-red-500/90 hover:bg-red-500 text-white"
               }`}
               title="Toggle microphone (M)"
             >
-              {micOn ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
+              {micOn ? (
+                <Mic className="w-4 h-4" />
+              ) : (
+                <MicOff className="w-4 h-4" />
+              )}
               <span className="hidden sm:inline">{micOn ? "Mic" : "Muted"}</span>
             </button>
 
             <button
               type="button"
               onClick={toggleCam}
-              className={`h-11 px-3.5 rounded-xl flex items-center gap-2 text-xs font-medium cursor-pointer transition-colors ${
+              className={`h-11 px-3 sm:px-3.5 rounded-xl flex items-center gap-2 text-xs font-medium cursor-pointer transition-colors ${
                 camOn
                   ? "bg-white/[0.08] hover:bg-white/[0.14] text-white"
                   : "bg-red-500/90 hover:bg-red-500 text-white"
               }`}
               title="Toggle camera (V)"
             >
-              {camOn ? <Video className="w-4 h-4" /> : <VideoOff className="w-4 h-4" />}
+              {camOn ? (
+                <Video className="w-4 h-4" />
+              ) : (
+                <VideoOff className="w-4 h-4" />
+              )}
               <span className="hidden sm:inline">{camOn ? "Cam" : "Off"}</span>
             </button>
 
-            {/* Primary Share Tab / Rave Cinema Trigger */}
-            {localCinemaStream ? (
+            {rave.active ? (
               <button
                 type="button"
-                onClick={handleStopCinema}
-                className="h-11 px-4 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 text-xs font-semibold flex items-center gap-2 cursor-pointer"
+                onClick={() => handleStopCinema(true)}
+                className="h-11 px-3 sm:px-4 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 text-xs font-semibold flex items-center gap-2 cursor-pointer"
               >
                 <MonitorOff className="w-4 h-4" />
-                <span>Stop Cinema</span>
+                <span className="hidden sm:inline">Stop Cinema</span>
               </button>
             ) : (
-              <button
-                type="button"
-                onClick={handleStartTabShare}
-                className="h-11 px-4 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#08090B] text-xs font-semibold flex items-center gap-2 cursor-pointer shadow-[0_0_24px_rgba(245,158,11,0.25)]"
-                title="Share Netflix, YouTube, or any browser tab (auto-detects video)"
-              >
-                <MonitorPlay className="w-4 h-4" />
-                <span>Share Tab</span>
-              </button>
+              canShareTab && (
+                <button
+                  type="button"
+                  onClick={handleStartTabShare}
+                  className="h-11 px-3 sm:px-4 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#08090B] text-xs font-semibold flex items-center gap-2 cursor-pointer shadow-[0_0_24px_rgba(245,158,11,0.25)]"
+                  title="Share Netflix, YouTube, or any browser tab (auto-detects video)"
+                >
+                  <MonitorPlay className="w-4 h-4" />
+                  <span className="hidden sm:inline">Share Tab</span>
+                </button>
+              )
             )}
 
             <button
               type="button"
               onClick={() => setShowWatchModal(true)}
-              className="h-11 px-3.5 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] text-white text-xs font-medium flex items-center gap-2 cursor-pointer"
+              className="h-11 px-3 sm:px-3.5 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] text-white text-xs font-medium flex items-center gap-2 cursor-pointer"
               title="Watch YouTube, Direct URL, or Local Movie"
             >
               <Film className="w-4 h-4 text-amber-400" />
               <span className="hidden sm:inline">Watch</span>
             </button>
 
-            {/* Quick One-Tap Voice Auto-Sync Button */}
             <button
               type="button"
               onClick={() => {
@@ -1912,7 +2326,7 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
                   handleToggleVoiceSync();
                 }
               }}
-              className={`h-11 px-3.5 rounded-xl text-xs font-medium flex items-center gap-2 cursor-pointer transition-colors ${
+              className={`h-11 px-3 sm:px-3.5 rounded-xl text-xs font-medium flex items-center gap-2 cursor-pointer transition-colors ${
                 voiceSyncEnabled
                   ? "bg-emerald-500/20 border border-emerald-500/40 text-emerald-300"
                   : "bg-white/[0.08] hover:bg-white/[0.14] text-zinc-200"
@@ -1928,10 +2342,13 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
             <button
               type="button"
               onClick={() => {
-                handleStopCinema();
+                // Only stop cinema for the room if WE were the sharer!
+                const amSharer =
+                  raveRef.current.sharerPeerId === localPeerIdRef.current;
+                handleStopCinema(amSharer);
                 router.push("/");
               }}
-              className="h-11 px-4 rounded-xl bg-red-600 hover:bg-red-500 text-white text-xs font-semibold flex items-center gap-2 cursor-pointer"
+              className="h-11 px-3 sm:px-4 rounded-xl bg-red-600 hover:bg-red-500 text-white text-xs font-semibold flex items-center gap-2 cursor-pointer"
               title="Leave call"
             >
               <PhoneOff className="w-4 h-4" />
@@ -1939,7 +2356,6 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
             </button>
           </div>
 
-          {/* Right: Fullscreen Toggle */}
           <div className="hidden md:flex items-center justify-end gap-2">
             <button
               type="button"
@@ -1957,7 +2373,6 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
         </div>
       </footer>
 
-      {/* Watch Together Source Modal */}
       <WatchTogetherModal
         open={showWatchModal}
         onClose={() => setShowWatchModal(false)}
@@ -1968,7 +2383,6 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
         onStartLocalFile={handleStartLocalFile}
       />
 
-      {/* Subtitle Directory & Voice Auto-Sync Drawer */}
       <SubtitleDrawer
         open={showSubDrawer}
         onClose={() => setShowSubDrawer(false)}
@@ -1988,13 +2402,16 @@ export function KinoRoom({ roomCode }: { roomCode: string }) {
         onToggleSubtitles={() => setSubEnabled((s) => !s)}
         onLoadSubtitles={handleLoadSubtitles}
         onClearSubtitles={handleClearSubtitles}
-        onChangeOffset={(delta) => setSubOffset((o) => Number((o + delta).toFixed(2)))}
+        onChangeOffset={(delta) =>
+          setSubOffset((o) => Number((o + delta).toFixed(2)))
+        }
         onChangeFontSize={setSubFontSize}
         onToggleVoiceSync={handleToggleVoiceSync}
-        onTriggerVoiceSyncNow={() => voiceEngineRef.current?.triggerImmediateSync()}
+        onTriggerVoiceSyncNow={() =>
+          voiceEngineRef.current?.triggerImmediateSync()
+        }
       />
 
-      {/* Live Chat Slide-Over Drawer */}
       {showChatDrawer && (
         <aside
           aria-label="Room chat"

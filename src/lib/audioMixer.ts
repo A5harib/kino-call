@@ -2,8 +2,8 @@
  * Web Audio Cinema Mixer:
  * - Routes movie / shared-tab MediaStream audio through a GainNode (0..2.0 boost)
  *   + subtle cinema DynamicsCompressor so whispers stay audible and explosions don't clip.
- * - Tracks voice activity across mic/peer audio streams to perform smooth Auto-Ducking
- *   (dips movie volume by ~40% while a friend talks, smoothly restores 600ms after silence).
+ * - Performs smooth Auto-Ducking when any participant speaks.
+ * - Automatically resumes suspended AudioContext on user gesture.
  */
 export class CinemaAudioMixer {
   private ctx: AudioContext | null = null;
@@ -48,7 +48,6 @@ export class CinemaAudioMixer {
       this.duckGain = ctx.createGain();
       this.compressor = ctx.createDynamicsCompressor();
 
-      // Gentle cinema dialogue leveling
       this.compressor.threshold.value = -16;
       this.compressor.knee.value = 18;
       this.compressor.ratio.value = 3;
@@ -63,11 +62,16 @@ export class CinemaAudioMixer {
       this.duckGain.connect(this.compressor);
       this.compressor.connect(ctx.destination);
     } catch {
-      // Fallback: browser video element handles playback if Web Audio fails
+      // Fallback: browser handles playback if Web Audio fails
     }
   }
 
   detachMovieStream() {
+    if (this.duckReleaseTimer !== null) {
+      clearTimeout(this.duckReleaseTimer);
+      this.duckReleaseTimer = null;
+    }
+    this.isDucking = false;
     try {
       this.mediaSource?.disconnect();
       this.mediaGain?.disconnect();
@@ -106,9 +110,6 @@ export class CinemaAudioMixer {
     }
   }
 
-  /**
-   * Call when any participant (local or remote) is actively speaking.
-   */
   notifyVoiceActivity(speaking: boolean) {
     if (!this.autoDuckEnabled || !this.duckGain || !this.ctx) return;
 
@@ -137,9 +138,6 @@ export class CinemaAudioMixer {
   }
 
   destroy() {
-    if (this.duckReleaseTimer !== null) {
-      clearTimeout(this.duckReleaseTimer);
-    }
     this.detachMovieStream();
     if (this.ctx) {
       this.ctx.close().catch(() => {});
@@ -149,18 +147,20 @@ export class CinemaAudioMixer {
 }
 
 /**
- * Lightweight voice activity monitor for a MediaStream (mic or remote peer)
- * returning a normalized RMS level (0..1) and boolean speaking flag.
+ * Lightweight voice activity monitor that ONLY emits when `speaking` state
+ * actually changes (with a 320ms release hold), preventing 90ms render/network storms.
  */
 export class VoiceActivityMeter {
   private ctx: AudioContext | null = null;
   private analyser: AnalyserNode | null = null;
   private data: Uint8Array<ArrayBuffer> | null = null;
   private timer: number | null = null;
+  private isSpeaking = false;
+  private lastVoiceAt = 0;
 
   constructor(
     stream: MediaStream,
-    onLevel: (level: number, speaking: boolean) => void
+    onSpeakingChange: (speaking: boolean) => void
   ) {
     if (
       typeof window === "undefined" ||
@@ -186,6 +186,7 @@ export class VoiceActivityMeter {
 
       this.timer = window.setInterval(() => {
         if (!this.analyser || !this.data) return;
+        if (this.ctx?.state === "suspended") return;
         this.analyser.getByteTimeDomainData(this.data);
         let sumSq = 0;
         for (let i = 0; i < this.data.length; i++) {
@@ -194,11 +195,25 @@ export class VoiceActivityMeter {
         }
         const rms = Math.sqrt(sumSq / this.data.length);
         const level = Math.min(1, rms * 5.5);
-        onLevel(level, level > 0.14);
-      }, 90);
+        const now = Date.now();
+        if (level > 0.14) {
+          this.lastVoiceAt = now;
+          if (!this.isSpeaking) {
+            this.isSpeaking = true;
+            onSpeakingChange(true);
+          }
+        } else if (this.isSpeaking && now - this.lastVoiceAt > 320) {
+          this.isSpeaking = false;
+          onSpeakingChange(false);
+        }
+      }, 110);
     } catch {
       // ignore audio meter errors
     }
+  }
+
+  resume() {
+    this.ctx?.resume().catch(() => {});
   }
 
   destroy() {

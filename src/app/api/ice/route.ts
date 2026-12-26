@@ -1,4 +1,4 @@
-import { NextResponse } from "next/server";
+import { connection, NextResponse } from "next/server";
 
 const BASE_STUN: RTCIceServer[] = [
   { urls: "stun:stun.l.google.com:19302" },
@@ -8,16 +8,20 @@ const BASE_STUN: RTCIceServer[] = [
 ];
 
 export async function GET() {
+  // Ensure this route stays dynamic under Next.js 16 cacheComponents so env TURN credentials are always read at runtime
+  await connection();
+
   const iceServers: RTCIceServer[] = [...BASE_STUN];
 
-  // Optional Metered TURN API key (free tier: 20GB/mo)
   const meteredDomain = process.env.METERED_DOMAIN;
   const meteredKey = process.env.METERED_API_KEY;
   if (meteredDomain && meteredKey) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3000);
     try {
       const res = await fetch(
         `https://${meteredDomain}/api/v1/turn/credentials?apiKey=${encodeURIComponent(meteredKey)}`,
-        { cache: "no-store" }
+        { cache: "no-store", signal: controller.signal }
       );
       if (res.ok) {
         const dynamicServers = (await res.json()) as RTCIceServer[];
@@ -27,16 +31,20 @@ export async function GET() {
       }
     } catch {
       // Fall back to static/STUN below
+    } finally {
+      clearTimeout(timer);
     }
   }
 
-  // Optional static TURN env vars
   const turnUrl = process.env.TURN_URL;
   const turnUsername = process.env.TURN_USERNAME;
   const turnCredential = process.env.TURN_CREDENTIAL;
   if (turnUrl && turnUsername && turnCredential) {
     iceServers.push({
-      urls: turnUrl.split(",").map((u) => u.trim()).filter(Boolean),
+      urls: turnUrl
+        .split(",")
+        .map((u) => u.trim())
+        .filter(Boolean),
       username: turnUsername,
       credential: turnCredential,
     });

@@ -2,7 +2,6 @@
 
 import { pipeline, env, type AutomaticSpeechRecognitionPipeline } from "@huggingface/transformers";
 
-// Configure browser-only caching and prevent local filesystem lookups
 env.allowLocalModels = false;
 env.useBrowserCache = true;
 
@@ -12,7 +11,14 @@ let transcriber: AutomaticSpeechRecognitionPipeline | null = null;
 let loadingPromise: Promise<AutomaticSpeechRecognitionPipeline> | null = null;
 let activeDevice: "webgpu" | "wasm" = "wasm";
 
+function isMobileWorker(): boolean {
+  const ua = self.navigator?.userAgent || "";
+  return /Android|iPhone|iPad|iPod|Mobile/i.test(ua);
+}
+
 async function detectPreferredDevice(): Promise<"webgpu" | "wasm"> {
+  // Prefer lightweight q8 WASM on mobile devices to avoid heavy fp32 downloads/GPU OOM
+  if (isMobileWorker()) return "wasm";
   try {
     const nav = self.navigator as Navigator & {
       gpu?: { requestAdapter: () => Promise<unknown | null> };
@@ -32,23 +38,21 @@ async function ensureModel(): Promise<AutomaticSpeechRecognitionPipeline> {
   if (loadingPromise) return loadingPromise;
 
   loadingPromise = (async () => {
-    activeDevice = await detectPreferredDevice();
-    self.postMessage({
-      type: "status",
-      status: "loading",
-      device: activeDevice,
-      progress: 5,
-      message: `Loading tiny voice model (${activeDevice.toUpperCase()})...`,
-    });
+    try {
+      activeDevice = await detectPreferredDevice();
+      self.postMessage({
+        type: "status",
+        status: "loading",
+        device: activeDevice,
+        progress: 5,
+        message: `Loading tiny voice model (${activeDevice.toUpperCase()})...`,
+      });
 
-    const fileProgress = new Map<string, number>();
-    let maxReported = 5;
+      const fileProgress = new Map<string, number>();
+      let maxReported = 5;
 
-    const createPipe = async (device: "webgpu" | "wasm") => {
-      const loader = await pipeline(
-        "automatic-speech-recognition",
-        MODEL_ID,
-        {
+      const createPipe = async (device: "webgpu" | "wasm") => {
+        return pipeline("automatic-speech-recognition", MODEL_ID, {
           device,
           dtype: device === "webgpu" ? "fp32" : "q8",
           progress_callback: (info: {
@@ -59,8 +63,12 @@ async function ensureModel(): Promise<AutomaticSpeechRecognitionPipeline> {
             if (typeof info.progress === "number" && info.file) {
               fileProgress.set(info.file, info.progress);
               const vals = Array.from(fileProgress.values());
-              const avg = vals.reduce((a, b) => a + b, 0) / Math.max(1, vals.length);
-              const smooth = Math.max(maxReported, Math.min(99, Math.round(avg)));
+              const avg =
+                vals.reduce((a, b) => a + b, 0) / Math.max(1, vals.length);
+              const smooth = Math.max(
+                maxReported,
+                Math.min(99, Math.round(avg))
+              );
               maxReported = smooth;
               self.postMessage({
                 type: "progress",
@@ -70,32 +78,34 @@ async function ensureModel(): Promise<AutomaticSpeechRecognitionPipeline> {
               });
             }
           },
-        }
-      );
-      return loader;
-    };
+        });
+      };
 
-    try {
-      transcriber = await createPipe(activeDevice);
-    } catch {
-      // Fallback cleanly to WASM if WebGPU shader compilation fails on a driver
-      activeDevice = "wasm";
+      try {
+        transcriber = await createPipe(activeDevice);
+      } catch {
+        activeDevice = "wasm";
+        self.postMessage({
+          type: "status",
+          status: "loading",
+          device: "wasm",
+          progress: 10,
+          message: "Switching to WASM SIMD voice engine...",
+        });
+        transcriber = await createPipe("wasm");
+      }
+
       self.postMessage({
-        type: "status",
-        status: "loading",
-        device: "wasm",
-        progress: 10,
-        message: "Switching to WASM SIMD voice engine...",
+        type: "ready",
+        device: activeDevice,
+        model: MODEL_ID,
       });
-      transcriber = await createPipe("wasm");
+      return transcriber;
+    } catch (err) {
+      // Allow retrying on subsequent calls instead of caching a rejected promise forever
+      loadingPromise = null;
+      throw err;
     }
-
-    self.postMessage({
-      type: "ready",
-      device: activeDevice,
-      model: MODEL_ID,
-    });
-    return transcriber;
   })();
 
   return loadingPromise;
@@ -107,6 +117,7 @@ self.addEventListener("message", async (event: MessageEvent) => {
     | {
         type: "transcribe";
         id: string;
+        sessionId: number;
         audio: Float32Array;
         capturedAt: number;
         durationSeconds: number;
@@ -144,6 +155,7 @@ self.addEventListener("message", async (event: MessageEvent) => {
       self.postMessage({
         type: "transcript",
         id: msg.id,
+        sessionId: msg.sessionId,
         text,
         capturedAt: msg.capturedAt,
         durationSeconds: msg.durationSeconds,
@@ -154,6 +166,7 @@ self.addEventListener("message", async (event: MessageEvent) => {
       self.postMessage({
         type: "error",
         id: msg.id,
+        sessionId: msg.sessionId,
         message:
           err instanceof Error ? err.message : "Voice transcription failed",
       });
